@@ -17,6 +17,7 @@ const estado = {
   gravadorLocal: null,
   gravadorChamada: null,
   chunksGravacao: [],
+  canaisInscritos: new Set(), // canais de texto já "assinados" via WS, pra receber notificação
 };
 
 /* =========================================================
@@ -132,6 +133,50 @@ async function iniciarApp() {
   mostrarTela('tela-app');
   mostrarView('servidores');
   await carregarServidores();
+  pedirPermissaoNotificacao();
+  inscreverEmTodosOsCanaisDeTexto().catch(() => {});
+}
+
+function notificarMensagem(mensagem) {
+  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  try {
+    const n = new Notification(mensagem.nome, { body: mensagem.texto, tag: 'orbe-' + mensagem.id });
+    n.onclick = () => { window.focus(); n.close(); };
+  } catch (e) { /* alguns navegadores podem recusar silenciosamente */ }
+}
+
+// Se a aba estava em segundo plano e o usuário volta, o chat aberto pode estar
+// desatualizado (mensagens chegaram mas não foram desenhadas). Recarrega.
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && estado.canalAtual && estado.canalAtual.tipo === 'texto') {
+    api(`/canais/${estado.canalAtual.id}/mensagens`).then(historico => {
+      document.getElementById('lista-mensagens').innerHTML = '';
+      for (const m of historico) adicionarMensagemNaTela(m);
+    }).catch(() => {});
+  }
+});
+
+function pedirPermissaoNotificacao() {
+  if (!('Notification' in window)) return;
+  if (Notification.permission === 'default') {
+    Notification.requestPermission().catch(() => {});
+  }
+}
+
+// Entra (via WS) em todos os canais de TEXTO de todos os servidores do usuário,
+// só pra poder RECEBER as mensagens e notificar — sem isso o servidor nunca
+// manda mensagens de um canal que você não está "olhando" no momento.
+async function inscreverEmTodosOsCanaisDeTexto() {
+  const ws = await garantirWs();
+  for (const server of estado.servidores) {
+    const canais = await api(`/servidores/${server.id}/canais`);
+    for (const canal of canais) {
+      if (canal.tipo === 'texto' && !estado.canaisInscritos.has(canal.id)) {
+        estado.canaisInscritos.add(canal.id);
+        ws.send(JSON.stringify({ tipo: 'entrar_canal', canalId: canal.id }));
+      }
+    }
+  }
 }
 
 async function carregarServidores() {
@@ -179,6 +224,7 @@ document.getElementById('btn-criar-servidor').addEventListener('click', async ()
     const server = await api('/servidores', { method: 'POST', body: { nome } });
     estado.servidores.push(server);
     renderizarServidores();
+    inscreverEmTodosOsCanaisDeTexto().catch(() => {});
     toast('Servidor criado!');
   } catch (err) { toast(err.message); }
 });
@@ -190,6 +236,7 @@ document.getElementById('btn-entrar-servidor').addEventListener('click', async (
     const server = await api('/servidores/entrar', { method: 'POST', body: { convite } });
     if (!estado.servidores.find(s => s.id === server.id)) estado.servidores.push(server);
     renderizarServidores();
+    inscreverEmTodosOsCanaisDeTexto().catch(() => {});
     toast('Você entrou em ' + server.nome);
   } catch (err) { toast(err.message); }
 });
@@ -240,6 +287,7 @@ async function criarCanal(tipo) {
     await api(`/servidores/${estado.servidorAtual.id}/canais`, { method: 'POST', body: { nome, tipo } });
     const canais = await api(`/servidores/${estado.servidorAtual.id}/canais`);
     renderizarCanais(canais);
+    inscreverEmTodosOsCanaisDeTexto().catch(() => {});
   } catch (err) { toast(err.message); }
 }
 
@@ -268,18 +316,25 @@ function garantirWs() {
 }
 
 function tratarMensagemWs(msg) {
-  if (msg.tipo === 'mensagem' && estado.canalAtual && msg.canalId === estado.canalAtual.id) {
-    adicionarMensagemNaTela(msg.mensagem);
+  if (msg.tipo === 'mensagem') {
+    const vendoEsseCanal = estado.canalAtual && msg.canalId === estado.canalAtual.id && !document.hidden;
+    if (vendoEsseCanal) {
+      adicionarMensagemNaTela(msg.mensagem);
+    } else if (msg.mensagem.userId !== estado.usuario.id) {
+      notificarMensagem(msg.mensagem);
+    }
   }
-  if (msg.tipo === 'entrou_canal' && estado.canalAtual && msg.canalId === estado.canalAtual.id) {
-    // eu entrei: para cada membro já presente, EU inicio a conexão WebRTC
+  if (msg.tipo === 'entrou_canal' && estado.canalAtual && msg.canalId === estado.canalAtual.id && estado.canalAtual.tipo === 'voz') {
+    // eu entrei numa chamada: para cada membro já presente, EU inicio a conexão WebRTC
     for (const membro of msg.membros) {
       criarPeer(membro.id, membro.nome, true);
     }
   }
   if (msg.tipo === 'presenca_entrou' && estado.canalAtual && msg.canalId === estado.canalAtual.id && estado.canalAtual.tipo === 'voz') {
-    // alguém novo entrou: EU (que já estava) inicio a conexão
-    criarPeer(msg.usuario.id, msg.usuario.nome, true);
+    // alguém novo entrou: quem inicia a conexão é SEMPRE quem acabou de entrar
+    // (ver bloco 'entrou_canal' acima). Eu só espero a oferta chegar por 'sinal_webrtc'.
+    // Mostro uma tile vazia já com o nome, pra dar feedback visual de que a pessoa está aqui.
+    mostrarTilePendente(msg.usuario.id, msg.usuario.nome);
   }
   if (msg.tipo === 'presenca_saiu') {
     removerPeer(msg.usuarioId);
@@ -331,10 +386,11 @@ document.getElementById('form-mensagem').addEventListener('submit', (e) => {
 });
 
 function sairDoCanalAtual() {
-  if (estado.canalAtual && estado.ws) {
+  // Canais de TEXTO continuam "inscritos" (não mandamos sair_canal) pra
+  // continuar recebendo notificação de mensagem mesmo fora da tela do chat.
+  // Canais de VOZ precisam sair de verdade, senão a chamada não encerra.
+  if (estado.canalAtual && estado.canalAtual.tipo === 'voz' && estado.ws) {
     estado.ws.send(JSON.stringify({ tipo: 'sair_canal', canalId: estado.canalAtual.id }));
-  }
-  if (estado.canalAtual && estado.canalAtual.tipo === 'voz') {
     encerrarChamada();
   }
   estado.canalAtual = null;
@@ -380,9 +436,37 @@ function adicionarTileVideo(id, rotulo, stream, local) {
     tile.innerHTML = `<video autoplay playsinline ${local ? 'muted' : ''}></video><div class="sem-cam">${escapeHtml(iniciais(rotulo))}</div><div class="rotulo">${escapeHtml(rotulo)}</div>`;
     grade.appendChild(tile);
   }
+  tile.querySelector('.rotulo').textContent = rotulo;
   const video = tile.querySelector('video');
   video.srcObject = stream;
+  tentarTocarVideo(video);
   atualizarVisibilidadeCam(id, stream);
+}
+
+// Navegadores (principalmente no celular) bloqueiam áudio/vídeo autoplay sem
+// uma interação direta do usuário. Tentamos tocar, e se for bloqueado, ficamos
+// esperando o próximo toque na tela da chamada pra tentar de novo.
+function tentarTocarVideo(video) {
+  const resultado = video.play();
+  if (resultado && resultado.catch) {
+    resultado.catch(() => {
+      document.getElementById('view-chamada').addEventListener('click', function tentarDeNovo() {
+        video.play().catch(() => {});
+      }, { once: true });
+      document.getElementById('status-gravacao').textContent = 'Toque na tela para ativar áudio/vídeo da chamada.';
+    });
+  }
+}
+
+function mostrarTilePendente(id, rotulo) {
+  const grade = document.getElementById('grade-video');
+  if (document.getElementById('tile-' + id)) return;
+  const tile = document.createElement('div');
+  tile.className = 'video-tile';
+  tile.id = 'tile-' + id;
+  tile.innerHTML = `<video autoplay playsinline></video><div class="sem-cam">${escapeHtml(iniciais(rotulo))}</div><div class="rotulo">${escapeHtml(rotulo)} · conectando...</div>`;
+  tile.querySelector('video').style.display = 'none';
+  grade.appendChild(tile);
 }
 
 function atualizarVisibilidadeCam(id, stream) {
