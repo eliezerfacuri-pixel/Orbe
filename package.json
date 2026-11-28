@@ -1,0 +1,12 @@
+{
+  "name": "discord2-mobile",
+  "version": "1.0.0",
+  "description": "Chat em tempo real estilo Discord, com voz/vídeo e gravação, 100% Node nativo (sem dependências externas).",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

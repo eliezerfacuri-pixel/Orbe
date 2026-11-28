@@ -1,2 +1,7 @@
 # Orbe
-Aplicativo de conversa inspirado no discord, nele é possível gravar tela conversar e tudo mais
+
+Aplicativo de conversa inspirado no Discord, com servidores, canais, conversas, voz, vídeo e gravação.
+
+## Como executar
+
+npm start
