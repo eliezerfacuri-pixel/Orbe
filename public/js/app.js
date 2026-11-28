@@ -327,6 +327,7 @@ function tratarMensagemWs(msg) {
   if (msg.tipo === 'entrou_canal' && estado.canalAtual && msg.canalId === estado.canalAtual.id && estado.canalAtual.tipo === 'voz') {
     // eu entrei numa chamada: para cada membro já presente, EU inicio a conexão WebRTC
     for (const membro of msg.membros) {
+      mostrarTilePendente(membro.id, membro.nome);
       criarPeer(membro.id, membro.nome, true);
     }
   }
@@ -477,11 +478,20 @@ function atualizarVisibilidadeCam(id, stream) {
   tile.querySelector('.sem-cam').style.display = temCamAtiva ? 'none' : 'flex';
 }
 
+function atualizarRotuloConexao(userId, texto) {
+  const tile = document.getElementById('tile-' + userId);
+  if (tile) tile.querySelector('.rotulo').textContent = texto;
+}
+
 function criarPeer(userId, nome, souIniciador) {
   if (estado.peers.has(userId)) return;
   const pc = new RTCPeerConnection(RTC_CONFIG);
   const remoteStream = new MediaStream();
-  estado.peers.set(userId, { pc, stream: remoteStream, nome });
+  // candidatosPendentes: guarda candidatos ICE que chegam ANTES da gente
+  // conseguir aplicar a oferta/resposta remota — se tentar aplicar direto
+  // nessa hora o navegador recusa (e a chamada trava em "conectando" pra
+  // sempre). Guardamos e aplicamos depois que a descrição remota é setada.
+  estado.peers.set(userId, { pc, stream: remoteStream, nome, candidatosPendentes: [] });
 
   for (const track of estado.localStream.getTracks()) {
     pc.addTrack(track, estado.localStream);
@@ -498,6 +508,22 @@ function criarPeer(userId, nome, souIniciador) {
         tipo: 'sinal_webrtc', canalId: estado.canalAtual.id, destino: userId,
         payload: { tipo: 'candidate', candidate: ev.candidate },
       }));
+    }
+  };
+
+  pc.oniceconnectionstatechange = () => {
+    const estadoIce = pc.iceConnectionState;
+    if (estadoIce === 'connected' || estadoIce === 'completed') {
+      atualizarRotuloConexao(userId, nome);
+    } else if (estadoIce === 'checking') {
+      atualizarRotuloConexao(userId, nome + ' · conectando...');
+    } else if (estadoIce === 'failed') {
+      atualizarRotuloConexao(userId, nome + ' · falhou, tentando de novo...');
+      if (souIniciador && pc.restartIce) {
+        try { pc.restartIce(); } catch (e) { /* navegador não suporta */ }
+      }
+    } else if (estadoIce === 'disconnected') {
+      atualizarRotuloConexao(userId, nome + ' · instável...');
     }
   };
 
@@ -524,6 +550,7 @@ async function receberSinal(origem, payload) {
   const pc = peer.pc;
   if (payload.tipo === 'offer') {
     await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+    await esvaziarCandidatosPendentes(peer);
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
     estado.ws.send(JSON.stringify({
@@ -532,8 +559,20 @@ async function receberSinal(origem, payload) {
     }));
   } else if (payload.tipo === 'answer') {
     await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+    await esvaziarCandidatosPendentes(peer);
   } else if (payload.tipo === 'candidate') {
-    try { await pc.addIceCandidate(payload.candidate); } catch (e) { /* ignora */ }
+    if (pc.remoteDescription) {
+      try { await pc.addIceCandidate(payload.candidate); } catch (e) { /* ignora */ }
+    } else {
+      peer.candidatosPendentes.push(payload.candidate);
+    }
+  }
+}
+
+async function esvaziarCandidatosPendentes(peer) {
+  const lista = peer.candidatosPendentes.splice(0, peer.candidatosPendentes.length);
+  for (const candidato of lista) {
+    try { await peer.pc.addIceCandidate(candidato); } catch (e) { /* ignora */ }
   }
 }
 
