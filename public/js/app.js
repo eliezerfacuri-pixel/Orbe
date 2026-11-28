@@ -400,7 +400,19 @@ function sairDoCanalAtual() {
 /* =========================================================
    Chamada de voz/vídeo (WebRTC mesh)
    ========================================================= */
-const RTC_CONFIG = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
+// Além do STUN, incluímos um servidor TURN público gratuito (Open Relay Project)
+// como retransmissor de reserva. Sem TURN, celulares em redes diferentes/mais
+// restritas costumam ficar travados em "conectando" pra sempre, porque STUN
+// sozinho não consegue furar todo tipo de roteador/operadora.
+const RTC_CONFIG = {
+  iceServers: [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:openrelay.metered.ca:80' },
+    { urls: 'turn:openrelay.metered.ca:80', username: 'openrelayproject', credential: 'openrelayproject' },
+    { urls: 'turn:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' },
+    { urls: 'turn:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' },
+  ],
+};
 
 async function abrirCanalVoz(canal) {
   sairDoCanalAtual();
