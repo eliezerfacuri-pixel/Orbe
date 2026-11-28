@@ -490,6 +490,11 @@ function atualizarVisibilidadeCam(id, stream) {
   tile.querySelector('.sem-cam').style.display = temCamAtiva ? 'none' : 'flex';
 }
 
+function tipoDoCandidato(candidateStr) {
+  const m = /typ (\w+)/.exec(candidateStr || '');
+  return m ? m[1] : null;
+}
+
 function atualizarRotuloConexao(userId, texto) {
   const tile = document.getElementById('tile-' + userId);
   if (tile) tile.querySelector('.rotulo').textContent = texto;
@@ -503,7 +508,21 @@ function criarPeer(userId, nome, souIniciador) {
   // conseguir aplicar a oferta/resposta remota — se tentar aplicar direto
   // nessa hora o navegador recusa (e a chamada trava em "conectando" pra
   // sempre). Guardamos e aplicamos depois que a descrição remota é setada.
-  estado.peers.set(userId, { pc, stream: remoteStream, nome, candidatosPendentes: [] });
+  const diagnostico = { local: { host: 0, srflx: 0, relay: 0, prflx: 0 }, remoto: { host: 0, srflx: 0, relay: 0, prflx: 0 } };
+  estado.peers.set(userId, { pc, stream: remoteStream, nome, candidatosPendentes: [], diagnostico });
+
+  // Se depois de alguns segundos ainda não conectou, mostra na tela que tipo de
+  // candidato de rede foi encontrado — isso diz se o problema é STUN, TURN, ou
+  // se nenhum lado está nem gerando candidato nenhum.
+  const timerDiagnostico = setTimeout(() => {
+    if (pc.iceConnectionState === 'checking' || pc.iceConnectionState === 'new') {
+      const d = diagnostico;
+      atualizarRotuloConexao(userId, `${nome} · sem conectar (eu: h${d.local.host} s${d.local.srflx} r${d.local.relay} / ele: h${d.remoto.host} s${d.remoto.srflx} r${d.remoto.relay})`);
+    }
+  }, 7000);
+  pc.addEventListener('iceconnectionstatechange', () => {
+    if (pc.iceConnectionState !== 'checking' && pc.iceConnectionState !== 'new') clearTimeout(timerDiagnostico);
+  });
 
   for (const track of estado.localStream.getTracks()) {
     pc.addTrack(track, estado.localStream);
@@ -515,10 +534,25 @@ function criarPeer(userId, nome, souIniciador) {
   };
 
   pc.onicecandidate = (ev) => {
+    if (ev.candidate) {
+      const tipoCand = tipoDoCandidato(ev.candidate.candidate);
+      if (tipoCand) diagnostico.local[tipoCand] = (diagnostico.local[tipoCand] || 0) + 1;
+    }
     if (ev.candidate && estado.ws) {
+      // IMPORTANTE: nunca mandar o objeto RTCIceCandidate inteiro pro JSON.stringify —
+      // em vários navegadores ele serializa como {} (vazio), porque os campos são
+      // "getters" herdados, não propriedades próprias do objeto. Extraímos na mão.
       estado.ws.send(JSON.stringify({
         tipo: 'sinal_webrtc', canalId: estado.canalAtual.id, destino: userId,
-        payload: { tipo: 'candidate', candidate: ev.candidate },
+        payload: {
+          tipo: 'candidate',
+          candidate: {
+            candidate: ev.candidate.candidate,
+            sdpMid: ev.candidate.sdpMid,
+            sdpMLineIndex: ev.candidate.sdpMLineIndex,
+            usernameFragment: ev.candidate.usernameFragment,
+          },
+        },
       }));
     }
   };
@@ -544,9 +578,10 @@ function criarPeer(userId, nome, souIniciador) {
       try {
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
+        // mesmo cuidado aqui: manda só {type, sdp} puro, nunca o objeto inteiro.
         estado.ws.send(JSON.stringify({
           tipo: 'sinal_webrtc', canalId: estado.canalAtual.id, destino: userId,
-          payload: { tipo: 'offer', sdp: pc.localDescription },
+          payload: { tipo: 'offer', sdp: { type: pc.localDescription.type, sdp: pc.localDescription.sdp } },
         }));
       } catch (e) { console.error(e); }
     };
@@ -567,12 +602,14 @@ async function receberSinal(origem, payload) {
     await pc.setLocalDescription(answer);
     estado.ws.send(JSON.stringify({
       tipo: 'sinal_webrtc', canalId: estado.canalAtual.id, destino: origem,
-      payload: { tipo: 'answer', sdp: pc.localDescription },
+      payload: { tipo: 'answer', sdp: { type: pc.localDescription.type, sdp: pc.localDescription.sdp } },
     }));
   } else if (payload.tipo === 'answer') {
     await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
     await esvaziarCandidatosPendentes(peer);
   } else if (payload.tipo === 'candidate') {
+    const tipoCand = tipoDoCandidato(payload.candidate && payload.candidate.candidate);
+    if (tipoCand) peer.diagnostico.remoto[tipoCand] = (peer.diagnostico.remoto[tipoCand] || 0) + 1;
     if (pc.remoteDescription) {
       try { await pc.addIceCandidate(payload.candidate); } catch (e) { /* ignora */ }
     } else {
