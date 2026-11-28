@@ -114,7 +114,7 @@ async function apiRouter(req, res, url) {
     if (jaExiste) return enviaJson(res, 409, { erro: 'Esse nome de usuário já existe.' });
     const userId = db.id();
     data.users[userId] = { id: userId, nome, senhaHash: hashSenha(senha), criadoEm: Date.now(), servidores: [] };
-    db.save();
+    await db.save();
     const token = gerarToken(userId);
     return enviaJson(res, 200, { token, usuario: { id: userId, nome } });
   }
@@ -160,7 +160,7 @@ async function apiRouter(req, res, url) {
 
     usuario.servidores = usuario.servidores || [];
     usuario.servidores.push(serverId);
-    db.save();
+    await db.save();
     return enviaJson(res, 200, data.servers[serverId]);
   }
 
@@ -172,7 +172,7 @@ async function apiRouter(req, res, url) {
     if (!server.membros.includes(usuario.id)) server.membros.push(usuario.id);
     usuario.servidores = usuario.servidores || [];
     if (!usuario.servidores.includes(server.id)) usuario.servidores.push(server.id);
-    db.save();
+    await db.save();
     return enviaJson(res, 200, server);
   }
 
@@ -192,7 +192,7 @@ async function apiRouter(req, res, url) {
     const canalId = db.id();
     data.channels[canalId] = { id: canalId, serverId: server.id, nome, tipo };
     server.canais.push(canalId);
-    db.save();
+    await db.save();
     return enviaJson(res, 200, data.channels[canalId]);
   }
 
@@ -263,7 +263,7 @@ server.on('upgrade', (req, socket, head) => {
   const ws = upgrade(req, socket, head);
   if (!ws) { socket.destroy(); return; }
 
-  ws.on('message', (raw) => {
+  ws.on('message', async (raw) => {
     let msg;
     try { msg = JSON.parse(raw); } catch (e) { return; }
     const data = db.load();
@@ -296,7 +296,7 @@ server.on('upgrade', (req, socket, head) => {
       if (!data.messages[canalId]) data.messages[canalId] = [];
       data.messages[canalId].push(item);
       if (data.messages[canalId].length > 500) data.messages[canalId].shift();
-      db.save();
+      await db.save();
       broadcast(canalId, { tipo: 'mensagem', canalId, mensagem: item });
       return;
     }
@@ -322,6 +322,11 @@ server.on('upgrade', (req, socket, head) => {
   ws.on('close', () => removeDeTodosOsCanais(ws));
 });
 
-server.listen(PORT, () => {
-  console.log(`Servidor rodando em http://localhost:${PORT}`);
+db.init().then(() => {
+  server.listen(PORT, () => {
+    console.log(`Servidor rodando na porta ${PORT}`);
+  });
+}).catch((err) => {
+  console.error('Falha ao iniciar o banco de dados:', err);
+  process.exit(1);
 });
