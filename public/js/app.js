@@ -192,23 +192,40 @@ function iniciais(nome) {
   return nome.trim().slice(0, 2).toUpperCase();
 }
 
+// Gera uma cor estável a partir do nome (mesmo nome = sempre a mesma cor),
+// pra avatares e tiles de vídeo terem identidade visual sem precisar de foto.
+function corPorNome(nome) {
+  let hash = 0;
+  for (let i = 0; i < nome.length; i++) hash = (hash * 31 + nome.charCodeAt(i)) >>> 0;
+  const h1 = hash % 360;
+  const h2 = (h1 + 55) % 360;
+  return `linear-gradient(135deg, hsl(${h1} 80% 62%), hsl(${h2} 80% 55%))`;
+}
+
 function renderizarServidores() {
   const ul = document.getElementById('lista-servidores');
   ul.innerHTML = '';
   if (estado.servidores.length === 0) {
-    ul.innerHTML = '<p style="color:var(--texto-fraco);padding:20px;text-align:center">Você ainda não está em nenhum servidor. Crie um ou entre com um convite.</p>';
+    ul.innerHTML = `
+      <div class="estado-vazio">
+        <div class="icone-vazio">🪐</div>
+        <p>Você ainda não está em nenhum servidor.<br>Crie um ou entre com um código de convite.</p>
+      </div>`;
     return;
   }
-  for (const s of estado.servidores) {
+  estado.servidores.forEach((s, i) => {
     const li = document.createElement('li');
     li.className = 'item-servidor';
+    li.style.animationDelay = (i * 0.05) + 's';
+    const qtdMembros = (s.membros || []).length;
     li.innerHTML = `
-      <div class="servidor-icone">${iniciais(s.nome)}</div>
-      <div class="servidor-info"><strong>${escapeHtml(s.nome)}</strong><span>Convite: ${s.convite}</span></div>
+      <div class="servidor-icone" style="background:${corPorNome(s.nome)}">${iniciais(s.nome)}</div>
+      <div class="servidor-info"><strong>${escapeHtml(s.nome)}</strong><span>${qtdMembros} ${qtdMembros === 1 ? 'membro' : 'membros'} · convite ${s.convite}</span></div>
+      <span class="servidor-seta">›</span>
     `;
     li.addEventListener('click', () => abrirServidor(s));
     ul.appendChild(li);
-  }
+  });
 }
 
 function escapeHtml(str) {
@@ -364,14 +381,23 @@ async function abrirCanalTexto(canal) {
 
 function adicionarMensagemNaTela(m) {
   const ul = document.getElementById('lista-mensagens');
-  const li = document.createElement('li');
-  li.className = 'msg';
   const ehEu = m.userId === estado.usuario.id;
   const hora = new Date(m.criadoEm).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+
+  // Agrupa com a mensagem anterior se for da mesma pessoa (visual tipo Discord/WhatsApp)
+  const ultimaLi = ul.lastElementChild;
+  const agrupar = ultimaLi && ultimaLi.dataset.userId === m.userId;
+
+  const li = document.createElement('li');
+  li.className = 'msg' + (ehEu ? ' eu' : '') + (agrupar ? ' agrupada' : '');
+  li.dataset.userId = m.userId;
   li.innerHTML = `
-    <div class="autor ${ehEu ? 'eu' : ''}">${escapeHtml(m.nome)}</div>
-    <div class="texto">${escapeHtml(m.texto)}</div>
-    <div class="hora">${hora}</div>
+    <div class="msg-avatar" style="background:${corPorNome(m.nome)}">${escapeHtml(iniciais(m.nome))}</div>
+    <div class="msg-corpo">
+      ${agrupar ? '' : `<div class="autor">${escapeHtml(m.nome)}</div>`}
+      <div class="msg-balao">${escapeHtml(m.texto)}</div>
+      <div class="hora">${hora}</div>
+    </div>
   `;
   ul.appendChild(li);
   ul.scrollTop = ul.scrollHeight;
@@ -446,7 +472,7 @@ function adicionarTileVideo(id, rotulo, stream, local) {
     tile = document.createElement('div');
     tile.className = 'video-tile';
     tile.id = 'tile-' + id;
-    tile.innerHTML = `<video autoplay playsinline ${local ? 'muted' : ''}></video><div class="sem-cam">${escapeHtml(iniciais(rotulo))}</div><div class="rotulo">${escapeHtml(rotulo)}</div>`;
+    tile.innerHTML = `<video autoplay playsinline ${local ? 'muted' : ''}></video><div class="sem-cam" style="background:${corPorNome(rotulo)}">${escapeHtml(iniciais(rotulo))}</div><div class="anel-fala"></div><div class="rotulo">${escapeHtml(rotulo)}</div>`;
     grade.appendChild(tile);
   }
   tile.querySelector('.rotulo').textContent = rotulo;
@@ -454,6 +480,45 @@ function adicionarTileVideo(id, rotulo, stream, local) {
   video.srcObject = stream;
   tentarTocarVideo(video);
   atualizarVisibilidadeCam(id, stream);
+  monitorarVolume(id, stream);
+}
+
+// Detecta quando a pessoa está falando (volume do microfone acima de um limiar)
+// e acende um anel/brilho na tile dela — dá vida pra chamada e ajuda a saber
+// quem está com o áudio ativo de verdade.
+const monitoresDeVolume = new Map(); // id -> { ctx, raf }
+
+function monitorarVolume(id, stream) {
+  if (monitoresDeVolume.has(id)) pararMonitorVolume(id);
+  if (!stream.getAudioTracks().length) return;
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    const ctx = new AudioCtx();
+    const origem = ctx.createMediaStreamSource(stream);
+    const analisador = ctx.createAnalyser();
+    analisador.fftSize = 512;
+    origem.connect(analisador);
+    const dados = new Uint8Array(analisador.frequencyBinCount);
+    let raf;
+    function passo() {
+      analisador.getByteFrequencyData(dados);
+      const media = dados.reduce((a, b) => a + b, 0) / dados.length;
+      const tile = document.getElementById('tile-' + id);
+      if (tile) tile.classList.toggle('falando', media > 14);
+      raf = requestAnimationFrame(passo);
+    }
+    passo();
+    monitoresDeVolume.set(id, { ctx, raf });
+  } catch (e) { /* alguns navegadores podem recusar, segue sem o efeito */ }
+}
+
+function pararMonitorVolume(id) {
+  const m = monitoresDeVolume.get(id);
+  if (m) {
+    cancelAnimationFrame(m.raf);
+    m.ctx.close().catch(() => {});
+    monitoresDeVolume.delete(id);
+  }
 }
 
 // Navegadores (principalmente no celular) bloqueiam áudio/vídeo autoplay sem
@@ -631,6 +696,7 @@ function removerPeer(userId) {
     peer.pc.close();
     estado.peers.delete(userId);
   }
+  pararMonitorVolume(userId);
   const tile = document.getElementById('tile-' + userId);
   if (tile) tile.remove();
 }
@@ -658,6 +724,7 @@ function encerrarChamada() {
   pararGravacaoLocal(true);
   pararGravacaoChamada(true);
   for (const userId of [...estado.peers.keys()]) removerPeer(userId);
+  pararMonitorVolume('local');
   if (estado.localStream) {
     estado.localStream.getTracks().forEach(t => t.stop());
     estado.localStream = null;
@@ -711,7 +778,7 @@ function iniciarGravacaoLocal(botao) {
   rec.start();
   estado.gravadorLocal = rec;
   botao.textContent = '⏹ Parar';
-  botao.classList.add('ativo');
+  botao.classList.add('gravando');
   document.getElementById('status-gravacao').textContent = '⏺ Gravando sua câmera/voz...';
 }
 
@@ -722,7 +789,7 @@ function pararGravacaoLocal(silencioso) {
   }
   const botao = document.getElementById('btn-gravar-local');
   botao.textContent = '⏺ Gravar eu';
-  botao.classList.remove('ativo');
+  botao.classList.remove('gravando');
 }
 
 /* --- Gravar a "tela" da chamada (todos os vídeos + áudio de todos) --- */
@@ -812,7 +879,7 @@ function iniciarGravacaoChamada(botao) {
   };
   rec.start();
   estado.gravadorChamada = rec;
-  botao.classList.add('ativo');
+  botao.classList.add('gravando');
   document.getElementById('status-gravacao').textContent = '⏺ Gravando a chamada inteira...';
 }
 
@@ -821,7 +888,7 @@ function pararGravacaoChamada(silencioso) {
     try { estado.gravadorChamada.stop(); } catch (e) {}
     estado.gravadorChamada = null;
   }
-  document.getElementById('btn-gravar-tela').classList.remove('ativo');
+  document.getElementById('btn-gravar-tela').classList.remove('gravando');
 }
 
 /* =========================================================
