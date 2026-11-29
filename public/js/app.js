@@ -477,20 +477,68 @@ document.getElementById('btn-convite').addEventListener('click', () => {
 /* =========================================================
    WebSocket
    ========================================================= */
+let wsConexaoPendente = null;
+
 function garantirWs() {
-  if (estado.ws && estado.ws.readyState === WebSocket.OPEN) return Promise.resolve(estado.ws);
-  return new Promise((resolve, reject) => {
-    const protocolo = location.protocol === 'https:' ? 'wss' : 'ws';
-    const ws = new WebSocket(`${protocolo}://${location.host}/ws?token=${encodeURIComponent(estado.token)}`);
-    ws.addEventListener('open', () => { estado.ws = ws; resolve(ws); });
-    ws.addEventListener('message', (ev) => tratarMensagemWs(JSON.parse(ev.data)));
+  if (estado.ws && estado.ws.readyState === WebSocket.OPEN) {
+    return Promise.resolve(estado.ws);
+  }
+
+  if (estado.ws && estado.ws.readyState === WebSocket.CONNECTING && wsConexaoPendente) {
+    return wsConexaoPendente;
+  }
+
+  const protocolo = location.protocol === 'https:' ? 'wss' : 'ws';
+  const ws = new WebSocket(`${protocolo}://${location.host}/ws?token=${encodeURIComponent(estado.token)}`);
+  estado.ws = ws;
+
+  let conexao;
+  conexao = new Promise((resolve, reject) => {
+    let finalizada = false;
+
+    function limparPendente() {
+      if (wsConexaoPendente === conexao) wsConexaoPendente = null;
+    }
+
+    ws.addEventListener('open', () => {
+      if (finalizada) return;
+      finalizada = true;
+      limparPendente();
+      resolve(ws);
+    });
+
+    ws.addEventListener('message', (ev) => {
+      try {
+        tratarMensagemWs(JSON.parse(ev.data));
+      } catch (erro) {
+        console.error('Erro ao processar mensagem WebSocket:', erro);
+      }
+    });
+
     ws.addEventListener('close', () => {
       if (estado.ws === ws) estado.ws = null;
       estado.servidoresInscritos.clear();
       estado.canaisInscritos.clear();
+
+      if (!finalizada) {
+        finalizada = true;
+        limparPendente();
+        reject(new Error('Conexão WebSocket encerrada antes de abrir.'));
+      }
     });
-    ws.addEventListener('error', (e) => reject(e));
+
+    ws.addEventListener('error', () => {
+      if (finalizada) return;
+      finalizada = true;
+      if (estado.ws === ws) estado.ws = null;
+      limparPendente();
+      reject(new Error('Não foi possível conectar ao servidor.'));
+      try { ws.close(); } catch (_) {}
+    });
   });
+
+  wsConexaoPendente = conexao;
+  return conexao;
 }
 
 function tratarMensagemWs(msg) {
@@ -649,6 +697,12 @@ function conteudoMensagem(m) {
 
 function adicionarMensagemNaTela(m) {
   const ul = document.getElementById('lista-mensagens');
+
+  // Evita exibir novamente uma mensagem que já está na lista.
+  if (m.id != null && Array.from(ul.children).some(item =>
+    item.dataset.mensagemId === String(m.id)
+  )) return;
+
   const ehEu = m.userId === estado.usuario.id;
   const hora = new Date(m.criadoEm).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
 
