@@ -49,16 +49,34 @@ function enviaJson(res, status, obj) {
   res.end(body);
 }
 
-function lerCorpo(req) {
+function lerCorpo(req, limiteBytes) {
+  limiteBytes = limiteBytes || 1e6;
   return new Promise((resolve, reject) => {
     let data = '';
-    req.on('data', (c) => { data += c; if (data.length > 1e6) req.destroy(); });
+    let estourou = false;
+    req.on('data', (c) => {
+      data += c;
+      if (data.length > limiteBytes) { estourou = true; req.destroy(); }
+    });
     req.on('end', () => {
+      if (estourou) return resolve({ __estourou: true });
       try { resolve(data ? JSON.parse(data) : {}); } catch (e) { resolve({}); }
     });
     req.on('error', reject);
   });
 }
+
+// ---------- uploads (imagens coladas/enviadas no chat) ----------
+const UPLOADS_DIR = path.join(__dirname, '..', 'data', 'uploads');
+try { fs.mkdirSync(UPLOADS_DIR, { recursive: true }); } catch (e) { /* já existe */ }
+
+const EXTENSAO_POR_MIME = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+};
+const LIMITE_UPLOAD_BYTES = 6 * 1024 * 1024; // ~6MB decodificado
 
 // ---------- arquivos estáticos ----------
 const MIME = {
@@ -114,7 +132,7 @@ async function apiRouter(req, res, url) {
     if (jaExiste) return enviaJson(res, 409, { erro: 'Esse nome de usuário já existe.' });
     const userId = db.id();
     data.users[userId] = { id: userId, nome, senhaHash: hashSenha(senha), criadoEm: Date.now(), servidores: [] };
-    await db.save();
+    db.save();
     const token = gerarToken(userId);
     return enviaJson(res, 200, { token, usuario: { id: userId, nome } });
   }
@@ -160,7 +178,7 @@ async function apiRouter(req, res, url) {
 
     usuario.servidores = usuario.servidores || [];
     usuario.servidores.push(serverId);
-    await db.save();
+    db.save();
     return enviaJson(res, 200, data.servers[serverId]);
   }
 
@@ -172,7 +190,7 @@ async function apiRouter(req, res, url) {
     if (!server.membros.includes(usuario.id)) server.membros.push(usuario.id);
     usuario.servidores = usuario.servidores || [];
     if (!usuario.servidores.includes(server.id)) usuario.servidores.push(server.id);
-    await db.save();
+    db.save();
     return enviaJson(res, 200, server);
   }
 
@@ -192,7 +210,7 @@ async function apiRouter(req, res, url) {
     const canalId = db.id();
     data.channels[canalId] = { id: canalId, serverId: server.id, nome, tipo };
     server.canais.push(canalId);
-    await db.save();
+    db.save();
     return enviaJson(res, 200, data.channels[canalId]);
   }
 
@@ -203,10 +221,50 @@ async function apiRouter(req, res, url) {
     return enviaJson(res, 200, lista);
   }
 
+  const membrosMatch = url.pathname.match(/^\/api\/servidores\/([^/]+)\/membros$/);
+  if (membrosMatch && req.method === 'GET') {
+    const server = data.servers[membrosMatch[1]];
+    if (!server) return enviaJson(res, 404, { erro: 'Servidor não encontrado.' });
+    const lista = server.membros.map(uid => data.users[uid]).filter(Boolean).map(u => ({ id: u.id, nome: u.nome }));
+    return enviaJson(res, 200, lista);
+  }
+
+  if (url.pathname === '/api/upload' && req.method === 'POST') {
+    const body = await lerCorpo(req, LIMITE_UPLOAD_BYTES * 1.4); // base64 infla ~33%
+    if (body.__estourou) return enviaJson(res, 413, { erro: 'Arquivo muito grande (máx. 6MB).' });
+    const tipo = String(body.tipo || '');
+    const ext = EXTENSAO_POR_MIME[tipo];
+    if (!ext) return enviaJson(res, 400, { erro: 'Tipo de imagem não suportado.' });
+    let buffer;
+    try { buffer = Buffer.from(String(body.dataBase64 || ''), 'base64'); } catch (e) {
+      return enviaJson(res, 400, { erro: 'Dados de imagem inválidos.' });
+    }
+    if (!buffer.length || buffer.length > LIMITE_UPLOAD_BYTES) {
+      return enviaJson(res, 413, { erro: 'Arquivo muito grande (máx. 6MB).' });
+    }
+    const nomeArquivo = db.id() + ext;
+    fs.writeFileSync(path.join(UPLOADS_DIR, nomeArquivo), buffer);
+    return enviaJson(res, 200, { url: '/uploads/' + nomeArquivo, nome: String(body.nomeOriginal || 'imagem').slice(0, 80), tipo });
+  }
+
   return enviaJson(res, 404, { erro: 'Rota não encontrada.' });
 }
 
 // ---------- servidor HTTP ----------
+const MIME_UPLOAD = { '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' };
+
+function serveUpload(req, res, urlPath) {
+  const nomeArquivo = path.basename(urlPath); // evita ../ saindo da pasta
+  const filePath = path.join(UPLOADS_DIR, nomeArquivo);
+  if (!filePath.startsWith(UPLOADS_DIR)) { res.writeHead(403); return res.end(); }
+  fs.readFile(filePath, (err, data) => {
+    if (err) { res.writeHead(404); return res.end('Não encontrado'); }
+    const ext = path.extname(filePath);
+    res.writeHead(200, { 'Content-Type': MIME_UPLOAD[ext] || 'application/octet-stream', 'Cache-Control': 'public, max-age=31536000' });
+    res.end(data);
+  });
+}
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
   if (url.pathname.startsWith('/api/')) {
@@ -215,6 +273,9 @@ const server = http.createServer((req, res) => {
       enviaJson(res, 500, { erro: 'Erro interno.' });
     });
     return;
+  }
+  if (url.pathname.startsWith('/uploads/')) {
+    return serveUpload(req, res, url.pathname.slice('/uploads/'.length));
   }
   serveStatic(req, res, url.pathname);
 });
@@ -263,7 +324,7 @@ server.on('upgrade', (req, socket, head) => {
   const ws = upgrade(req, socket, head);
   if (!ws) { socket.destroy(); return; }
 
-  ws.on('message', async (raw) => {
+  ws.on('message', (raw) => {
     let msg;
     try { msg = JSON.parse(raw); } catch (e) { return; }
     const data = db.load();
@@ -291,13 +352,77 @@ server.on('upgrade', (req, socket, head) => {
     if (msg.tipo === 'mensagem') {
       const canalId = msg.canalId;
       const texto = String(msg.texto || '').slice(0, 2000);
-      if (!texto.trim()) return;
-      const item = { id: db.id(), userId: usuario.id, nome: usuario.nome, texto, criadoEm: Date.now() };
+      const anexo = msg.anexo && typeof msg.anexo.url === 'string'
+        ? { url: msg.anexo.url, nome: String(msg.anexo.nome || 'imagem').slice(0, 80), tipo: String(msg.anexo.tipo || '') }
+        : null;
+      if (!texto.trim() && !anexo) return; // precisa ter texto OU anexo
       if (!data.messages[canalId]) data.messages[canalId] = [];
+
+      let respostaPreview = null;
+      if (msg.respostaPara) {
+        const original = data.messages[canalId].find(m => m.id === msg.respostaPara);
+        if (original) {
+          respostaPreview = {
+            id: original.id,
+            nome: original.nome,
+            texto: original.apagada ? '(mensagem apagada)' : (original.texto || '(imagem)').slice(0, 120),
+          };
+        }
+      }
+
+      const item = {
+        id: db.id(), userId: usuario.id, nome: usuario.nome, texto, criadoEm: Date.now(),
+        editadoEm: null, apagada: false, respostaPara: respostaPreview, anexo, reacoes: {},
+      };
       data.messages[canalId].push(item);
       if (data.messages[canalId].length > 500) data.messages[canalId].shift();
-      await db.save();
+      db.save();
       broadcast(canalId, { tipo: 'mensagem', canalId, mensagem: item });
+      return;
+    }
+
+    if (msg.tipo === 'editar_mensagem') {
+      const lista = data.messages[msg.canalId];
+      const item = lista && lista.find(m => m.id === msg.mensagemId);
+      if (!item || item.userId !== usuario.id || item.apagada) return;
+      const texto = String(msg.texto || '').slice(0, 2000);
+      if (!texto.trim()) return;
+      item.texto = texto;
+      item.editadoEm = Date.now();
+      db.save();
+      broadcast(msg.canalId, { tipo: 'mensagem_editada', canalId: msg.canalId, mensagemId: item.id, texto: item.texto, editadoEm: item.editadoEm });
+      return;
+    }
+
+    if (msg.tipo === 'apagar_mensagem') {
+      const lista = data.messages[msg.canalId];
+      const item = lista && lista.find(m => m.id === msg.mensagemId);
+      if (!item || item.userId !== usuario.id || item.apagada) return;
+      item.apagada = true;
+      item.texto = '';
+      item.anexo = null;
+      db.save();
+      broadcast(msg.canalId, { tipo: 'mensagem_apagada', canalId: msg.canalId, mensagemId: item.id });
+      return;
+    }
+
+    if (msg.tipo === 'reagir') {
+      const lista = data.messages[msg.canalId];
+      const item = lista && lista.find(m => m.id === msg.mensagemId);
+      const emoji = String(msg.emoji || '').slice(0, 8);
+      if (!item || !emoji || item.apagada) return;
+      if (!item.reacoes[emoji]) item.reacoes[emoji] = [];
+      const posicao = item.reacoes[emoji].indexOf(usuario.id);
+      if (posicao === -1) item.reacoes[emoji].push(usuario.id);
+      else item.reacoes[emoji].splice(posicao, 1);
+      if (item.reacoes[emoji].length === 0) delete item.reacoes[emoji];
+      db.save();
+      broadcast(msg.canalId, { tipo: 'mensagem_reagida', canalId: msg.canalId, mensagemId: item.id, reacoes: item.reacoes });
+      return;
+    }
+
+    if (msg.tipo === 'digitando') {
+      broadcast(msg.canalId, { tipo: 'usuario_digitando', canalId: msg.canalId, usuarioId: usuario.id, nome: usuario.nome }, ws);
       return;
     }
 
@@ -322,11 +447,6 @@ server.on('upgrade', (req, socket, head) => {
   ws.on('close', () => removeDeTodosOsCanais(ws));
 });
 
-db.init().then(() => {
-  server.listen(PORT, () => {
-    console.log(`Servidor rodando na porta ${PORT}`);
-  });
-}).catch((err) => {
-  console.error('Falha ao iniciar o banco de dados:', err);
-  process.exit(1);
+server.listen(PORT, () => {
+  console.log(`Servidor rodando em http://localhost:${PORT}`);
 });

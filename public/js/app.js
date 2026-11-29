@@ -18,6 +18,12 @@ const estado = {
   gravadorChamada: null,
   chunksGravacao: [],
   canaisInscritos: new Set(), // canais de texto já "assinados" via WS, pra receber notificação
+  membrosServidorAtual: [], // [{id, nome}] do servidor aberto, usado pra destacar @menções
+  respondendoA: null, // {id, nome, texto} da mensagem que está sendo respondida
+  editandoId: null, // id da mensagem em edição (input reaproveitado)
+  anexoPendente: null, // {dataBase64, tipo, nomeOriginal, urlPreview} antes de enviar
+  digitando: new Map(), // userId -> { nome, timer } de quem está digitando no canal aberto
+  ultimoEnvioDigitando: 0,
 };
 
 /* =========================================================
@@ -139,8 +145,10 @@ async function iniciarApp() {
 
 function notificarMensagem(mensagem) {
   if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  const corpo = mensagem.texto || (mensagem.anexo ? '📷 Enviou uma imagem' : '');
+  const titulo = mensagemMeMenciona(mensagem.texto) ? `${mensagem.nome} mencionou você` : mensagem.nome;
   try {
-    const n = new Notification(mensagem.nome, { body: mensagem.texto, tag: 'orbe-' + mensagem.id });
+    const n = new Notification(titulo, { body: corpo, tag: 'orbe-' + mensagem.id });
     n.onclick = () => { window.focus(); n.close(); };
   } catch (e) { /* alguns navegadores podem recusar silenciosamente */ }
 }
@@ -268,6 +276,7 @@ async function abrirServidor(server) {
   try {
     const canais = await api(`/servidores/${server.id}/canais`);
     renderizarCanais(canais);
+    estado.membrosServidorAtual = await api(`/servidores/${server.id}/membros`);
   } catch (err) { toast(err.message); }
 }
 
@@ -360,6 +369,38 @@ function tratarMensagemWs(msg) {
   if (msg.tipo === 'sinal_webrtc') {
     receberSinal(msg.origem, msg.payload);
   }
+
+  if (msg.tipo === 'mensagem_editada') {
+    atualizarMensagemNaTela(msg.mensagemId, (li) => {
+      const balao = li.querySelector('.msg-balao');
+      if (!balao) return;
+      const img = balao.querySelector('.msg-imagem');
+      balao.innerHTML = (img ? img.outerHTML : '')
+        + (msg.texto ? `<div>${destacarMencoes(escapeHtml(msg.texto))}</div>` : '')
+        + '<span class="msg-editado-marca">(editada)</span>';
+    });
+  }
+  if (msg.tipo === 'mensagem_apagada') {
+    atualizarMensagemNaTela(msg.mensagemId, (li) => {
+      const citacao = li.querySelector('.msg-citacao');
+      if (citacao) citacao.remove();
+      const balaoAntigo = li.querySelector('.msg-balao');
+      if (balaoAntigo) balaoAntigo.outerHTML = '<div class="msg-balao msg-apagada">Mensagem apagada</div>';
+      const reacoesWrap = li.querySelector('.msg-reacoes-wrap');
+      if (reacoesWrap) reacoesWrap.innerHTML = '';
+      const acoes = li.querySelector('.msg-acoes');
+      if (acoes) acoes.remove();
+    });
+  }
+  if (msg.tipo === 'mensagem_reagida') {
+    atualizarMensagemNaTela(msg.mensagemId, (li) => {
+      const wrap = li.querySelector('.msg-reacoes-wrap');
+      if (wrap) wrap.innerHTML = renderizarReacoes(msg.mensagemId, msg.reacoes);
+    });
+  }
+  if (msg.tipo === 'usuario_digitando' && estado.canalAtual && msg.canalId === estado.canalAtual.id) {
+    registrarDigitando(msg.usuarioId, msg.nome);
+  }
 }
 
 /* =========================================================
@@ -371,12 +412,72 @@ async function abrirCanalTexto(canal) {
   document.getElementById('nome-canal-atual').textContent = canal.nome;
   mostrarView('chat');
   document.getElementById('lista-mensagens').innerHTML = '';
+  cancelarResposta();
+  cancelarEdicao();
+  removerAnexoPendente();
+  for (const v of estado.digitando.values()) clearTimeout(v.timer);
+  estado.digitando.clear();
+  atualizarIndicadorDigitando();
   try {
     const historico = await api(`/canais/${canal.id}/mensagens`);
     for (const m of historico) adicionarMensagemNaTela(m);
     const ws = await garantirWs();
     ws.send(JSON.stringify({ tipo: 'entrar_canal', canalId: canal.id }));
   } catch (err) { toast(err.message); }
+}
+
+const EMOJIS_RAPIDOS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
+
+// Troca @Nome (de alguém que é membro do servidor atual) por um destaque visual.
+// Trabalha em cima do texto JÁ escapado (sem HTML perigoso), então é seguro.
+function destacarMencoes(textoEscapado) {
+  if (!estado.membrosServidorAtual.length) return textoEscapado;
+  const nomes = [...estado.membrosServidorAtual].sort((a, b) => b.nome.length - a.nome.length);
+  let resultado = textoEscapado;
+  for (const membro of nomes) {
+    const nomeEscapado = escapeHtml(membro.nome).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp('@' + nomeEscapado + '\\b', 'gi');
+    resultado = resultado.replace(re, `<span class="mencao">@${escapeHtml(membro.nome)}</span>`);
+  }
+  return resultado;
+}
+
+function mensagemMeMenciona(texto) {
+  if (!estado.usuario) return false;
+  const re = new RegExp('@' + estado.usuario.nome.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'i');
+  return re.test(texto || '');
+}
+
+function renderizarReacoes(mensagemId, reacoes) {
+  const entradas = Object.entries(reacoes || {});
+  if (!entradas.length) return '';
+  return `<div class="msg-reacoes">${entradas.map(([emoji, userIds]) => {
+    const minha = userIds.includes(estado.usuario.id) ? ' minha' : '';
+    return `<button class="reacao-chip${minha}" data-mensagem-id="${mensagemId}" data-emoji="${emoji}">${emoji} ${userIds.length}</button>`;
+  }).join('')}</div>`;
+}
+
+function fecharMenusDeAcoes() {
+  document.querySelectorAll('.menu-acoes').forEach(m => m.remove());
+  document.querySelectorAll('.msg.tem-menu-aberto').forEach(li => li.classList.remove('tem-menu-aberto'));
+}
+
+function conteudoMensagem(m) {
+  if (m.apagada) return '<div class="msg-balao msg-apagada">Mensagem apagada</div>';
+  let html = '';
+  if (m.respostaPara) {
+    html += `<div class="msg-citacao"><strong>${escapeHtml(m.respostaPara.nome)}</strong> · ${escapeHtml(m.respostaPara.texto)}</div>`;
+  }
+  html += '<div class="msg-balao">';
+  if (m.anexo) {
+    html += `<img class="msg-imagem" src="${escapeHtml(m.anexo.url)}" alt="${escapeHtml(m.anexo.nome)}" loading="lazy">`;
+  }
+  if (m.texto) {
+    html += `<div>${destacarMencoes(escapeHtml(m.texto))}</div>`;
+  }
+  if (m.editadoEm) html += '<span class="msg-editado-marca">(editada)</span>';
+  html += '</div>';
+  return html;
 }
 
 function adicionarMensagemNaTela(m) {
@@ -386,31 +487,242 @@ function adicionarMensagemNaTela(m) {
 
   // Agrupa com a mensagem anterior se for da mesma pessoa (visual tipo Discord/WhatsApp)
   const ultimaLi = ul.lastElementChild;
-  const agrupar = ultimaLi && ultimaLi.dataset.userId === m.userId;
+  const agrupar = ultimaLi && ultimaLi.dataset.userId === m.userId && !m.respostaPara;
 
   const li = document.createElement('li');
-  li.className = 'msg' + (ehEu ? ' eu' : '') + (agrupar ? ' agrupada' : '');
+  li.className = 'msg' + (ehEu ? ' eu' : '') + (agrupar ? ' agrupada' : '') + (mensagemMeMenciona(m.texto) && !ehEu ? ' me-mencionou' : '');
   li.dataset.userId = m.userId;
+  li.dataset.mensagemId = m.id;
+  li.dataset.nomeAutor = m.nome;
   li.innerHTML = `
     <div class="msg-avatar" style="background:${corPorNome(m.nome)}">${escapeHtml(iniciais(m.nome))}</div>
     <div class="msg-corpo">
       ${agrupar ? '' : `<div class="autor">${escapeHtml(m.nome)}</div>`}
-      <div class="msg-balao">${escapeHtml(m.texto)}</div>
+      ${conteudoMensagem(m)}
+      <div class="msg-reacoes-wrap">${renderizarReacoes(m.id, m.reacoes)}</div>
       <div class="hora">${hora}</div>
     </div>
+    ${m.apagada ? '' : `<div class="msg-acoes"><button class="btn-abrir-menu" title="Mais opções">⋯</button></div>`}
   `;
   ul.appendChild(li);
   ul.scrollTop = ul.scrollHeight;
 }
 
-document.getElementById('form-mensagem').addEventListener('submit', (e) => {
+// Delegação de eventos: a lista é recriada/crescida o tempo todo, então um
+// único listener no container cobre as mensagens antigas e as novas.
+document.getElementById('lista-mensagens').addEventListener('click', (e) => {
+  const chipReacao = e.target.closest('.reacao-chip');
+  if (chipReacao) {
+    enviarReacao(chipReacao.dataset.mensagemId, chipReacao.dataset.emoji);
+    return;
+  }
+  const botaoMenu = e.target.closest('.btn-abrir-menu');
+  if (botaoMenu) {
+    e.stopPropagation();
+    abrirMenuAcoes(botaoMenu);
+    return;
+  }
+  const imagem = e.target.closest('.msg-imagem');
+  if (imagem) {
+    window.open(imagem.src, '_blank');
+    return;
+  }
+  fecharMenusDeAcoes();
+});
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('.msg-acoes')) fecharMenusDeAcoes();
+});
+
+function abrirMenuAcoes(botao) {
+  fecharMenusDeAcoes();
+  const li = botao.closest('.msg');
+  li.classList.add('tem-menu-aberto');
+  const mensagemId = li.dataset.mensagemId;
+  const ehEu = li.classList.contains('eu');
+
+  const menu = document.createElement('div');
+  menu.className = 'menu-acoes';
+  menu.innerHTML = `
+    <div class="menu-acoes-emojis">${EMOJIS_RAPIDOS.map(em => `<button data-emoji="${em}">${em}</button>`).join('')}</div>
+    <button data-acao="responder">↩ Responder</button>
+    ${ehEu ? '<button data-acao="editar">✎ Editar</button>' : ''}
+    ${ehEu ? '<button data-acao="apagar" class="perigo">🗑 Apagar</button>' : ''}
+  `;
+  menu.addEventListener('click', (e) => {
+    const emojiBtn = e.target.closest('[data-emoji]');
+    if (emojiBtn) { enviarReacao(mensagemId, emojiBtn.dataset.emoji); fecharMenusDeAcoes(); return; }
+    const acaoBtn = e.target.closest('[data-acao]');
+    if (!acaoBtn) return;
+    if (acaoBtn.dataset.acao === 'responder') iniciarResposta(mensagemId);
+    if (acaoBtn.dataset.acao === 'editar') iniciarEdicao(mensagemId);
+    if (acaoBtn.dataset.acao === 'apagar') apagarMensagem(mensagemId);
+    fecharMenusDeAcoes();
+  });
+  botao.closest('.msg-acoes').appendChild(menu);
+}
+
+function enviarReacao(mensagemId, emoji) {
+  if (!estado.ws || !estado.canalAtual) return;
+  estado.ws.send(JSON.stringify({ tipo: 'reagir', canalId: estado.canalAtual.id, mensagemId, emoji }));
+}
+
+function iniciarResposta(mensagemId) {
+  const li = document.querySelector(`.msg[data-mensagem-id="${mensagemId}"]`);
+  if (!li) return;
+  const nome = li.dataset.nomeAutor;
+  const balao = li.querySelector('.msg-balao');
+  const textoPreview = (balao ? balao.textContent : '').slice(0, 100);
+  estado.respondendoA = { id: mensagemId, nome: nome || '...', texto: textoPreview };
+  cancelarEdicao();
+  document.getElementById('barra-resposta-nome').textContent = estado.respondendoA.nome;
+  document.getElementById('barra-resposta-texto').textContent = textoPreview;
+  document.getElementById('barra-resposta').classList.remove('oculto');
+  document.getElementById('input-mensagem').focus();
+}
+
+document.getElementById('btn-cancelar-resposta').addEventListener('click', () => {
+  estado.respondendoA = null;
+  document.getElementById('barra-resposta').classList.add('oculto');
+});
+
+function iniciarEdicao(mensagemId) {
+  const li = document.querySelector(`.msg[data-mensagem-id="${mensagemId}"]`);
+  if (!li) return;
+  const balao = li.querySelector('.msg-balao');
+  // pega só o texto puro (ignora marcação de "(editada)" e citação)
+  const clone = balao.cloneNode(true);
+  clone.querySelectorAll('.msg-editado-marca, .msg-imagem').forEach(n => n.remove());
+  cancelarResposta();
+  estado.editandoId = mensagemId;
+  document.getElementById('barra-edicao').classList.remove('oculto');
+  const input = document.getElementById('input-mensagem');
+  input.value = clone.textContent.trim();
+  input.focus();
+}
+
+function cancelarResposta() {
+  estado.respondendoA = null;
+  document.getElementById('barra-resposta').classList.add('oculto');
+}
+function cancelarEdicao() {
+  estado.editandoId = null;
+  document.getElementById('barra-edicao').classList.add('oculto');
+  document.getElementById('input-mensagem').value = '';
+}
+document.getElementById('btn-cancelar-edicao').addEventListener('click', cancelarEdicao);
+
+function apagarMensagem(mensagemId) {
+  if (!estado.ws || !estado.canalAtual) return;
+  if (!confirm('Apagar esta mensagem?')) return;
+  estado.ws.send(JSON.stringify({ tipo: 'apagar_mensagem', canalId: estado.canalAtual.id, mensagemId }));
+}
+
+function atualizarMensagemNaTela(mensagemId, aplicar) {
+  const li = document.querySelector(`.msg[data-mensagem-id="${mensagemId}"]`);
+  if (!li) return;
+  aplicar(li);
+}
+
+document.getElementById('form-mensagem').addEventListener('submit', async (e) => {
   e.preventDefault();
   const input = document.getElementById('input-mensagem');
   const texto = input.value.trim();
-  if (!texto || !estado.canalAtual || !estado.ws) return;
-  estado.ws.send(JSON.stringify({ tipo: 'mensagem', canalId: estado.canalAtual.id, texto }));
+  if (!estado.canalAtual || !estado.ws) return;
+
+  if (estado.editandoId) {
+    if (!texto) return;
+    estado.ws.send(JSON.stringify({ tipo: 'editar_mensagem', canalId: estado.canalAtual.id, mensagemId: estado.editandoId, texto }));
+    cancelarEdicao();
+    return;
+  }
+
+  if (!texto && !estado.anexoPendente) return;
+
+  let anexo = null;
+  if (estado.anexoPendente) {
+    const pendente = estado.anexoPendente;
+    const botaoEnviar = document.querySelector('.barra-mensagem button[type="submit"]');
+    botaoEnviar.disabled = true;
+    try {
+      anexo = await api('/upload', { method: 'POST', body: { dataBase64: pendente.dataBase64, tipo: pendente.tipo, nomeOriginal: pendente.nomeOriginal } });
+    } catch (err) {
+      toast(err.message);
+      botaoEnviar.disabled = false;
+      return;
+    }
+    botaoEnviar.disabled = false;
+  }
+
+  estado.ws.send(JSON.stringify({
+    tipo: 'mensagem', canalId: estado.canalAtual.id, texto,
+    respostaPara: estado.respondendoA ? estado.respondendoA.id : null,
+    anexo,
+  }));
   input.value = '';
+  cancelarResposta();
+  removerAnexoPendente();
 });
+
+/* --- anexar imagem --- */
+document.getElementById('btn-anexar').addEventListener('click', () => {
+  document.getElementById('input-arquivo').click();
+});
+
+document.getElementById('input-arquivo').addEventListener('change', (e) => {
+  const arquivo = e.target.files[0];
+  e.target.value = ''; // permite escolher o mesmo arquivo de novo depois
+  if (!arquivo) return;
+  if (arquivo.size > 6 * 1024 * 1024) {
+    toast('Imagem muito grande (máx. 6MB).');
+    return;
+  }
+  const leitor = new FileReader();
+  leitor.onload = () => {
+    const resultado = leitor.result; // "data:image/png;base64,AAAA..."
+    const base64 = resultado.slice(resultado.indexOf(',') + 1);
+    estado.anexoPendente = { dataBase64: base64, tipo: arquivo.type, nomeOriginal: arquivo.name };
+    document.getElementById('preview-anexo-img').src = resultado;
+    document.getElementById('preview-anexo').classList.remove('oculto');
+  };
+  leitor.readAsDataURL(arquivo);
+});
+
+function removerAnexoPendente() {
+  estado.anexoPendente = null;
+  document.getElementById('preview-anexo').classList.add('oculto');
+  document.getElementById('preview-anexo-img').src = '';
+}
+document.getElementById('btn-remover-anexo').addEventListener('click', removerAnexoPendente);
+
+/* --- "fulano está digitando..." --- */
+document.getElementById('input-mensagem').addEventListener('input', () => {
+  if (!estado.ws || !estado.canalAtual || estado.editandoId) return;
+  const agora = Date.now();
+  if (agora - estado.ultimoEnvioDigitando < 2500) return;
+  estado.ultimoEnvioDigitando = agora;
+  estado.ws.send(JSON.stringify({ tipo: 'digitando', canalId: estado.canalAtual.id }));
+});
+
+function atualizarIndicadorDigitando() {
+  const el = document.getElementById('indicador-digitando');
+  const nomes = [...estado.digitando.values()].map(v => v.nome);
+  if (!nomes.length) { el.classList.remove('mostrar'); return; }
+  const texto = nomes.length === 1 ? `${nomes[0]} está digitando...` : `${nomes.join(', ')} estão digitando...`;
+  el.textContent = texto;
+  el.classList.add('mostrar');
+}
+
+function registrarDigitando(usuarioId, nome) {
+  if (usuarioId === estado.usuario.id) return;
+  const existente = estado.digitando.get(usuarioId);
+  if (existente) clearTimeout(existente.timer);
+  const timer = setTimeout(() => {
+    estado.digitando.delete(usuarioId);
+    atualizarIndicadorDigitando();
+  }, 3500);
+  estado.digitando.set(usuarioId, { nome, timer });
+  atualizarIndicadorDigitando();
+}
 
 function sairDoCanalAtual() {
   // Canais de TEXTO continuam "inscritos" (não mandamos sair_canal) pra
