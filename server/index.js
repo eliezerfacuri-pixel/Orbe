@@ -112,6 +112,13 @@ function serveStatic(req, res, urlPath) {
 // ---------- rotas da API ----------
 async function apiRouter(req, res, url) {
   const data = db.load();
+  // Blindagem: se o arquivo de dados em disco estiver com algum campo
+  // faltando (por qualquer motivo — versão antiga, edição manual, etc.),
+  // evita que o servidor quebre com "Cannot convert undefined to object".
+  if (!data.users) data.users = {};
+  if (!data.servers) data.servers = {};
+  if (!data.channels) data.channels = {};
+  if (!data.messages) data.messages = {};
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
