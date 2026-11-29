@@ -454,6 +454,11 @@ server.on('upgrade', (req, socket, head) => {
   ws.on('close', () => removeDeTodosOsCanais(ws));
 });
 
-server.listen(PORT, () => {
-  console.log(`Servidor rodando em http://localhost:${PORT}`);
+db.init().then(() => {
+  server.listen(PORT, () => {
+    console.log(`Servidor rodando na porta ${PORT}`);
+  });
+}).catch((err) => {
+  console.error('Falha ao iniciar o banco de dados:', err);
+  process.exit(1);
 });
