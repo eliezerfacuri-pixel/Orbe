@@ -18,12 +18,6 @@ const estado = {
   gravadorChamada: null,
   chunksGravacao: [],
   canaisInscritos: new Set(), // canais de texto já "assinados" via WS, pra receber notificação
-  membrosServidorAtual: [], // [{id, nome}] do servidor aberto, usado pra destacar @menções
-  respondendoA: null, // {id, nome, texto} da mensagem que está sendo respondida
-  editandoId: null, // id da mensagem em edição (input reaproveitado)
-  anexoPendente: null, // {dataBase64, tipo, nomeOriginal, urlPreview} antes de enviar
-  digitando: new Map(), // userId -> { nome, timer } de quem está digitando no canal aberto
-  ultimoEnvioDigitando: 0,
 };
 
 /* =========================================================
@@ -274,7 +268,6 @@ async function abrirServidor(server) {
   try {
     const canais = await api(`/servidores/${server.id}/canais`);
     renderizarCanais(canais);
-    estado.membrosServidorAtual = await api(`/servidores/${server.id}/membros`);
   } catch (err) { toast(err.message); }
 }
 
@@ -386,59 +379,6 @@ async function abrirCanalTexto(canal) {
   } catch (err) { toast(err.message); }
 }
 
-const EMOJIS_RAPIDOS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
-
-// Troca @Nome (de alguém que é membro do servidor atual) por um destaque visual.
-// Trabalha em cima do texto JÁ escapado (sem HTML perigoso), então é seguro.
-function destacarMencoes(textoEscapado) {
-  if (!estado.membrosServidorAtual.length) return textoEscapado;
-  const nomes = [...estado.membrosServidorAtual].sort((a, b) => b.nome.length - a.nome.length);
-  let resultado = textoEscapado;
-  for (const membro of nomes) {
-    const nomeEscapado = escapeHtml(membro.nome).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const re = new RegExp('@' + nomeEscapado + '\\b', 'gi');
-    resultado = resultado.replace(re, `<span class="mencao">@${escapeHtml(membro.nome)}</span>`);
-  }
-  return resultado;
-}
-
-function mensagemMeMenciona(texto) {
-  if (!estado.usuario) return false;
-  const re = new RegExp('@' + estado.usuario.nome.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'i');
-  return re.test(texto || '');
-}
-
-function renderizarReacoes(mensagemId, reacoes) {
-  const entradas = Object.entries(reacoes || {});
-  if (!entradas.length) return '';
-  return `<div class="msg-reacoes">${entradas.map(([emoji, userIds]) => {
-    const minha = userIds.includes(estado.usuario.id) ? ' minha' : '';
-    return `<button class="reacao-chip${minha}" data-mensagem-id="${mensagemId}" data-emoji="${emoji}">${emoji} ${userIds.length}</button>`;
-  }).join('')}</div>`;
-}
-
-function fecharMenusDeAcoes() {
-  document.querySelectorAll('.menu-acoes').forEach(m => m.remove());
-}
-
-function conteudoMensagem(m) {
-  if (m.apagada) return '<div class="msg-balao msg-apagada">Mensagem apagada</div>';
-  let html = '';
-  if (m.respostaPara) {
-    html += `<div class="msg-citacao"><strong>${escapeHtml(m.respostaPara.nome)}</strong> · ${escapeHtml(m.respostaPara.texto)}</div>`;
-  }
-  html += '<div class="msg-balao">';
-  if (m.anexo) {
-    html += `<img class="msg-imagem" src="${escapeHtml(m.anexo.url)}" alt="${escapeHtml(m.anexo.nome)}" loading="lazy">`;
-  }
-  if (m.texto) {
-    html += `<div>${destacarMencoes(escapeHtml(m.texto))}</div>`;
-  }
-  if (m.editadoEm) html += '<span class="msg-editado-marca">(editada)</span>';
-  html += '</div>';
-  return html;
-}
-
 function adicionarMensagemNaTela(m) {
   const ul = document.getElementById('lista-mensagens');
   const ehEu = m.userId === estado.usuario.id;
@@ -446,139 +386,21 @@ function adicionarMensagemNaTela(m) {
 
   // Agrupa com a mensagem anterior se for da mesma pessoa (visual tipo Discord/WhatsApp)
   const ultimaLi = ul.lastElementChild;
-  const agrupar = ultimaLi && ultimaLi.dataset.userId === m.userId && !m.respostaPara;
+  const agrupar = ultimaLi && ultimaLi.dataset.userId === m.userId;
 
   const li = document.createElement('li');
-  li.className = 'msg' + (ehEu ? ' eu' : '') + (agrupar ? ' agrupada' : '') + (mensagemMeMenciona(m.texto) && !ehEu ? ' me-mencionou' : '');
+  li.className = 'msg' + (ehEu ? ' eu' : '') + (agrupar ? ' agrupada' : '');
   li.dataset.userId = m.userId;
-  li.dataset.mensagemId = m.id;
-  li.dataset.nomeAutor = m.nome;
   li.innerHTML = `
     <div class="msg-avatar" style="background:${corPorNome(m.nome)}">${escapeHtml(iniciais(m.nome))}</div>
     <div class="msg-corpo">
       ${agrupar ? '' : `<div class="autor">${escapeHtml(m.nome)}</div>`}
-      ${conteudoMensagem(m)}
-      <div class="msg-reacoes-wrap">${renderizarReacoes(m.id, m.reacoes)}</div>
+      <div class="msg-balao">${escapeHtml(m.texto)}</div>
       <div class="hora">${hora}</div>
     </div>
-    ${m.apagada ? '' : `<div class="msg-acoes"><button class="btn-abrir-menu" title="Mais opções">⋯</button></div>`}
   `;
   ul.appendChild(li);
   ul.scrollTop = ul.scrollHeight;
-}
-
-// Delegação de eventos: a lista é recriada/crescida o tempo todo, então um
-// único listener no container cobre as mensagens antigas e as novas.
-document.getElementById('lista-mensagens').addEventListener('click', (e) => {
-  const chipReacao = e.target.closest('.reacao-chip');
-  if (chipReacao) {
-    enviarReacao(chipReacao.dataset.mensagemId, chipReacao.dataset.emoji);
-    return;
-  }
-  const botaoMenu = e.target.closest('.btn-abrir-menu');
-  if (botaoMenu) {
-    e.stopPropagation();
-    abrirMenuAcoes(botaoMenu);
-    return;
-  }
-  const imagem = e.target.closest('.msg-imagem');
-  if (imagem) {
-    window.open(imagem.src, '_blank');
-    return;
-  }
-  fecharMenusDeAcoes();
-});
-document.addEventListener('click', (e) => {
-  if (!e.target.closest('.msg-acoes')) fecharMenusDeAcoes();
-});
-
-function abrirMenuAcoes(botao) {
-  fecharMenusDeAcoes();
-  const li = botao.closest('.msg');
-  const mensagemId = li.dataset.mensagemId;
-  const ehEu = li.classList.contains('eu');
-
-  const menu = document.createElement('div');
-  menu.className = 'menu-acoes';
-  menu.innerHTML = `
-    <div class="menu-acoes-emojis">${EMOJIS_RAPIDOS.map(em => `<button data-emoji="${em}">${em}</button>`).join('')}</div>
-    <button data-acao="responder">↩ Responder</button>
-    ${ehEu ? '<button data-acao="editar">✎ Editar</button>' : ''}
-    ${ehEu ? '<button data-acao="apagar" class="perigo">🗑 Apagar</button>' : ''}
-  `;
-  menu.addEventListener('click', (e) => {
-    const emojiBtn = e.target.closest('[data-emoji]');
-    if (emojiBtn) { enviarReacao(mensagemId, emojiBtn.dataset.emoji); fecharMenusDeAcoes(); return; }
-    const acaoBtn = e.target.closest('[data-acao]');
-    if (!acaoBtn) return;
-    if (acaoBtn.dataset.acao === 'responder') iniciarResposta(mensagemId);
-    if (acaoBtn.dataset.acao === 'editar') iniciarEdicao(mensagemId);
-    if (acaoBtn.dataset.acao === 'apagar') apagarMensagem(mensagemId);
-    fecharMenusDeAcoes();
-  });
-  botao.closest('.msg-acoes').appendChild(menu);
-}
-
-function enviarReacao(mensagemId, emoji) {
-  if (!estado.ws || !estado.canalAtual) return;
-  estado.ws.send(JSON.stringify({ tipo: 'reagir', canalId: estado.canalAtual.id, mensagemId, emoji }));
-}
-
-function iniciarResposta(mensagemId) {
-  const li = document.querySelector(`.msg[data-mensagem-id="${mensagemId}"]`);
-  if (!li) return;
-  const nome = li.dataset.nomeAutor;
-  const balao = li.querySelector('.msg-balao');
-  const textoPreview = (balao ? balao.textContent : '').slice(0, 100);
-  estado.respondendoA = { id: mensagemId, nome: nome || '...', texto: textoPreview };
-  cancelarEdicao();
-  document.getElementById('barra-resposta-nome').textContent = estado.respondendoA.nome;
-  document.getElementById('barra-resposta-texto').textContent = textoPreview;
-  document.getElementById('barra-resposta').classList.remove('oculto');
-  document.getElementById('input-mensagem').focus();
-}
-
-document.getElementById('btn-cancelar-resposta').addEventListener('click', () => {
-  estado.respondendoA = null;
-  document.getElementById('barra-resposta').classList.add('oculto');
-});
-
-function iniciarEdicao(mensagemId) {
-  const li = document.querySelector(`.msg[data-mensagem-id="${mensagemId}"]`);
-  if (!li) return;
-  const balao = li.querySelector('.msg-balao');
-  // pega só o texto puro (ignora marcação de "(editada)" e citação)
-  const clone = balao.cloneNode(true);
-  clone.querySelectorAll('.msg-editado-marca, .msg-imagem').forEach(n => n.remove());
-  cancelarResposta();
-  estado.editandoId = mensagemId;
-  document.getElementById('barra-edicao').classList.remove('oculto');
-  const input = document.getElementById('input-mensagem');
-  input.value = clone.textContent.trim();
-  input.focus();
-}
-
-function cancelarResposta() {
-  estado.respondendoA = null;
-  document.getElementById('barra-resposta').classList.add('oculto');
-}
-function cancelarEdicao() {
-  estado.editandoId = null;
-  document.getElementById('barra-edicao').classList.add('oculto');
-  document.getElementById('input-mensagem').value = '';
-}
-document.getElementById('btn-cancelar-edicao').addEventListener('click', cancelarEdicao);
-
-function apagarMensagem(mensagemId) {
-  if (!estado.ws || !estado.canalAtual) return;
-  if (!confirm('Apagar esta mensagem?')) return;
-  estado.ws.send(JSON.stringify({ tipo: 'apagar_mensagem', canalId: estado.canalAtual.id, mensagemId }));
-}
-
-function atualizarMensagemNaTela(mensagemId, aplicar) {
-  const li = document.querySelector(`.msg[data-mensagem-id="${mensagemId}"]`);
-  if (!li) return;
-  aplicar(li);
 }
 
 document.getElementById('form-mensagem').addEventListener('submit', (e) => {
