@@ -49,6 +49,7 @@
     </header>
     <ul id="lista-servidores" class="lista-servidores"></ul>
     <div class="acoes-servidor">
+      <button id="btn-mostrar-oficial" class="btn-secundario btn-mostrar-oficial" hidden>Mostrar comunidade oficial</button>
       <button id="btn-criar-servidor" class="btn-secundario">+ Criar servidor</button>
       <button id="btn-entrar-servidor" class="btn-secundario">Entrar com convite</button>
     </div>
@@ -59,8 +60,26 @@
     <header class="topo">
       <button class="btn-voltar" data-voltar="servidores">←</button>
       <h2 id="nome-servidor-atual">Servidor</h2>
+      <button id="btn-info-servidor" class="btn-icone" title="Detalhes do servidor" aria-expanded="false">ⓘ</button>
       <button id="btn-convite" class="btn-icone" title="Convite">🔗</button>
     </header>
+    <section id="painel-servidor" class="painel-servidor" hidden>
+      <div class="painel-servidor-topo">
+        <div id="painel-servidor-icone" class="painel-servidor-icone">O</div>
+        <div class="painel-servidor-identidade">
+          <strong id="painel-servidor-nome">Servidor</strong>
+          <p id="painel-servidor-descricao">Sem descrição.</p>
+          <span id="painel-servidor-cargo" class="cargo-atual"></span>
+        </div>
+        <button id="btn-editar-servidor" class="btn-secundario btn-editar-servidor" type="button">Editar</button>
+      </div>
+      <input id="input-icone-servidor" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+      <div class="painel-membros-cabecalho">
+        <h3>Membros</h3>
+        <span id="contador-membros-online">0 online</span>
+      </div>
+      <ul id="lista-membros-servidor" class="lista-membros-servidor"></ul>
+    </section>
     <div class="grupo-canais">
       <h3>Canais de texto</h3>
       <ul id="lista-canais-texto" class="lista-canais"></ul>

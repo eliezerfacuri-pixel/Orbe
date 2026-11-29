@@ -7,6 +7,7 @@ const estado = {
   token: localStorage.getItem('orbe_token') || null,
   usuario: JSON.parse(localStorage.getItem('orbe_usuario') || 'null'),
   servidores: [],
+  servidorOficialOculto: false,
   servidorAtual: null,
   canalAtual: null, // {id, nome, tipo, serverId}
   ws: null,
@@ -18,7 +19,9 @@ const estado = {
   gravadorChamada: null,
   chunksGravacao: [],
   canaisInscritos: new Set(), // canais de texto já "assinados" via WS, pra receber notificação
-  membrosServidorAtual: [], // [{id, nome}] do servidor aberto, usado pra destacar @menções
+  membrosServidorAtual: [], // [{id, nome, cargo, online}]
+  servidoresInscritos: new Set(),
+  membrosOnlineServidor: new Map(),
   respondendoA: null, // {id, nome, texto} da mensagem que está sendo respondida
   editandoId: null, // id da mensagem em edição (input reaproveitado)
   anexoPendente: null, // {dataBase64, tipo, nomeOriginal, urlPreview} antes de enviar
@@ -177,6 +180,10 @@ function pedirPermissaoNotificacao() {
 async function inscreverEmTodosOsCanaisDeTexto() {
   const ws = await garantirWs();
   for (const server of estado.servidores) {
+    if (!estado.servidoresInscritos.has(server.id)) {
+      estado.servidoresInscritos.add(server.id);
+      ws.send(JSON.stringify({ tipo: 'entrar_servidor', servidorId: server.id }));
+    }
     const canais = await api(`/servidores/${server.id}/canais`);
     for (const canal of canais) {
       if (canal.tipo === 'texto' && !estado.canaisInscritos.has(canal.id)) {
@@ -189,11 +196,41 @@ async function inscreverEmTodosOsCanaisDeTexto() {
 
 async function carregarServidores() {
   try {
-    estado.servidores = await api('/servidores');
+    const [servidores, estadoOficial] = await Promise.all([
+      api('/servidores'),
+      api('/servidores/oficial/estado'),
+    ]);
+    estado.servidores = servidores;
+    estado.servidorOficialOculto = !!estadoOficial.oculto;
     renderizarServidores();
   } catch (err) {
     toast(err.message);
   }
+}
+
+async function ocultarServidorOficial() {
+  try {
+    await api('/servidores/oficial/ocultar', { method: 'POST' });
+    estado.servidorOficialOculto = true;
+    const atual = estado.servidorAtual;
+    if (atual && atual.oficial) {
+      estado.servidorAtual = null;
+      mostrarView('servidores');
+    }
+    estado.servidores = estado.servidores.filter(server => !server.oficial);
+    renderizarServidores();
+    toast('Comunidade oficial ocultada. Você continua sendo membro.');
+  } catch (err) { toast(err.message); }
+}
+
+async function mostrarServidorOficial() {
+  try {
+    await api('/servidores/oficial/mostrar', { method: 'POST' });
+    estado.servidorOficialOculto = false;
+    await carregarServidores();
+    inscreverEmTodosOsCanaisDeTexto().catch(() => {});
+    toast('Comunidade oficial restaurada na sua lista.');
+  } catch (err) { toast(err.message); }
 }
 
 function iniciais(nome) {
@@ -213,11 +250,12 @@ function corPorNome(nome) {
 function renderizarServidores() {
   const ul = document.getElementById('lista-servidores');
   ul.innerHTML = '';
+  document.getElementById('btn-mostrar-oficial').hidden = !estado.servidorOficialOculto;
   if (estado.servidores.length === 0) {
     ul.innerHTML = `
       <div class="estado-vazio">
         <div class="icone-vazio">🪐</div>
-        <p>Você ainda não está em nenhum servidor.<br>Crie um ou entre com um código de convite.</p>
+        <p>Você ainda não está em nenhum servidor visível.<br>Crie um ou entre com um código de convite.</p>
       </div>`;
     return;
   }
@@ -226,12 +264,20 @@ function renderizarServidores() {
     li.className = 'item-servidor';
     li.style.animationDelay = (i * 0.05) + 's';
     const qtdMembros = (s.membros || []).length;
+    const icone = typeof s.icone === 'string' && /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(s.icone)
+      ? `<img src="${s.icone}" alt="">` : iniciais(s.nome);
     li.innerHTML = `
-      <div class="servidor-icone" style="background:${corPorNome(s.nome)}">${iniciais(s.nome)}</div>
-      <div class="servidor-info"><strong>${escapeHtml(s.nome)}</strong><span>${qtdMembros} ${qtdMembros === 1 ? 'membro' : 'membros'} · convite ${s.convite}</span></div>
+      <div class="servidor-icone" style="background:${s.icone ? 'var(--bg-elevado)' : corPorNome(s.nome)}">${icone}</div>
+      <div class="servidor-info"><strong>${escapeHtml(s.nome)}</strong><span>${s.oficial ? 'Comunidade oficial do Orbe · ' : ''}${qtdMembros} ${qtdMembros === 1 ? 'membro' : 'membros'}${s.oficial ? '' : ' · convite ' + escapeHtml(s.convite || '')}</span></div>
+      ${s.oficial ? '<button type="button" class="btn-ocultar-servidor" title="Ocultar comunidade oficial">Ocultar</button>' : ''}
       <span class="servidor-seta">›</span>
     `;
     li.addEventListener('click', () => abrirServidor(s));
+    const btnOcultar = li.querySelector('.btn-ocultar-servidor');
+    if (btnOcultar) btnOcultar.addEventListener('click', (event) => {
+      event.stopPropagation();
+      ocultarServidorOficial();
+    });
     ul.appendChild(li);
   });
 }
@@ -266,19 +312,123 @@ document.getElementById('btn-entrar-servidor').addEventListener('click', async (
   } catch (err) { toast(err.message); }
 });
 
+document.getElementById('btn-mostrar-oficial').addEventListener('click', mostrarServidorOficial);
+
 /* =========================================================
    Canais
    ========================================================= */
 async function abrirServidor(server) {
   estado.servidorAtual = server;
   document.getElementById('nome-servidor-atual').textContent = server.nome;
+  document.getElementById('btn-convite').hidden = !!server.oficial;
+  document.getElementById('painel-servidor').hidden = true;
+  document.getElementById('btn-info-servidor').setAttribute('aria-expanded', 'false');
   mostrarView('canais');
   try {
-    const canais = await api(`/servidores/${server.id}/canais`);
+    const [canais, membros] = await Promise.all([
+      api(`/servidores/${server.id}/canais`),
+      api(`/servidores/${server.id}/membros`)
+    ]);
     renderizarCanais(canais);
-    estado.membrosServidorAtual = await api(`/servidores/${server.id}/membros`);
+    estado.membrosServidorAtual = membros;
+    estado.membrosOnlineServidor.set(server.id, membros.filter(m => m.online));
+    renderizarPainelServidor();
   } catch (err) { toast(err.message); }
 }
+
+function renderizarPainelServidor() {
+  const server = estado.servidorAtual;
+  if (!server) return;
+  const membros = estado.membrosServidorAtual || [];
+  const onlineIds = new Set((estado.membrosOnlineServidor.get(server.id) || []).map(m => m.id));
+  document.getElementById('painel-servidor-nome').textContent = server.nome;
+  document.getElementById('painel-servidor-descricao').textContent = server.descricao || 'Este servidor ainda não tem descrição.';
+  const meuMembro = membros.find(m => m.id === estado.usuario.id);
+  document.getElementById('painel-servidor-cargo').textContent = meuMembro ? `Seu cargo: ${rotuloCargo(meuMembro.cargo)}` : '';
+  document.getElementById('btn-editar-servidor').hidden = server.dono !== estado.usuario.id;
+  const podeCriarCanais = meuMembro && ['dono', 'moderador'].includes(meuMembro.cargo);
+  document.getElementById('btn-criar-canal-texto').hidden = !podeCriarCanais;
+  document.getElementById('btn-criar-canal-voz').hidden = !podeCriarCanais;
+  const avatar = document.getElementById('painel-servidor-icone');
+  avatar.innerHTML = '';
+  if (server.icone && /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(server.icone)) {
+    const img = document.createElement('img'); img.src = server.icone; img.alt = 'Ícone do servidor'; avatar.appendChild(img);
+  } else { avatar.textContent = iniciais(server.nome); avatar.style.background = corPorNome(server.nome); }
+  const online = membros.filter(m => onlineIds.has(m.id));
+  const offline = membros.filter(m => !onlineIds.has(m.id));
+  document.getElementById('contador-membros-online').textContent = `${online.length} online · ${membros.length} membros`;
+  const ul = document.getElementById('lista-membros-servidor');
+  ul.innerHTML = '';
+  for (const membro of [...online, ...offline]) {
+    const li = document.createElement('li'); li.className = 'membro-servidor';
+    const cargo = membro.cargo || (membro.id === server.dono ? 'dono' : 'membro');
+    const podeEditarCargo = server.dono === estado.usuario.id && membro.id !== server.dono;
+    li.innerHTML = `<span class="status-presenca ${onlineIds.has(membro.id) ? 'online' : ''}"></span><span class="membro-nome">${escapeHtml(membro.nome)}</span><span class="badge-cargo ${cargo}">${rotuloCargo(cargo)}</span>${podeEditarCargo ? `<select class="seletor-cargo" data-membro-id="${escapeHtml(membro.id)}" aria-label="Cargo de ${escapeHtml(membro.nome)}"><option value="membro" ${cargo === 'membro' ? 'selected' : ''}>Membro</option><option value="moderador" ${cargo === 'moderador' ? 'selected' : ''}>Moderador</option></select>` : ''}`;
+    ul.appendChild(li);
+  }
+  ul.querySelectorAll('.seletor-cargo').forEach(select => select.addEventListener('change', async () => {
+    try {
+      await api(`/servidores/${server.id}/membros/${encodeURIComponent(select.dataset.membroId)}/cargo`, { method: 'PATCH', body: { cargo: select.value } });
+      const atualizado = await api(`/servidores/${server.id}/membros`);
+      estado.membrosServidorAtual = atualizado; renderizarPainelServidor(); toast('Cargo atualizado.');
+    } catch (err) { toast(err.message); abrirServidor(server); }
+  }));
+}
+
+function rotuloCargo(cargo) {
+  return cargo === 'dono' ? 'Dono' : cargo === 'moderador' ? 'Moderador' : 'Membro';
+}
+
+async function salvarEdicaoServidor(dados) {
+  const server = estado.servidorAtual;
+  const atualizado = await api(`/servidores/${server.id}`, { method: 'PATCH', body: dados });
+  Object.assign(server, atualizado);
+  const pos = estado.servidores.findIndex(s => s.id === server.id);
+  if (pos >= 0) estado.servidores[pos] = server;
+  document.getElementById('nome-servidor-atual').textContent = server.nome;
+  renderizarServidores(); renderizarPainelServidor();
+}
+
+ document.getElementById('btn-info-servidor').addEventListener('click', () => {
+  const painel = document.getElementById('painel-servidor');
+  painel.hidden = !painel.hidden;
+  document.getElementById('btn-info-servidor').setAttribute('aria-expanded', String(!painel.hidden));
+});
+
+document.getElementById('btn-editar-servidor').addEventListener('click', async () => {
+  if (!estado.servidorAtual || estado.servidorAtual.dono !== estado.usuario.id) return toast('Somente o dono pode editar o servidor.');
+  const nome = prompt('Nome do servidor:', estado.servidorAtual.nome);
+  if (nome === null) return;
+  const descricao = prompt('Descrição do servidor (até 240 caracteres):', estado.servidorAtual.descricao || '');
+  if (descricao === null) return;
+  try { await salvarEdicaoServidor({ nome, descricao }); toast('Informações atualizadas.'); }
+  catch (err) { toast(err.message); }
+});
+
+document.getElementById('painel-servidor-icone').addEventListener('click', () => {
+  if (!estado.servidorAtual || estado.servidorAtual.dono !== estado.usuario.id) return toast('Somente o dono pode trocar o ícone.');
+  document.getElementById('input-icone-servidor').click();
+});
+
+document.getElementById('input-icone-servidor').addEventListener('change', async (ev) => {
+  const file = ev.target.files && ev.target.files[0]; ev.target.value = '';
+  if (!file) return;
+  if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) return toast('Escolha uma imagem PNG, JPG ou WebP.');
+  try {
+    const dataUrl = await new Promise((resolve, reject) => {
+      const reader = new FileReader(); reader.onload = () => resolve(reader.result); reader.onerror = reject; reader.readAsDataURL(file);
+    });
+    const img = await new Promise((resolve, reject) => { const image = new Image(); image.onload = () => resolve(image); image.onerror = reject; image.src = dataUrl; });
+    const canvas = document.createElement('canvas'); canvas.width = 256; canvas.height = 256;
+    const ctx = canvas.getContext('2d');
+    const scale = Math.min(256 / img.width, 256 / img.height);
+    const w = img.width * scale, h = img.height * scale;
+    ctx.clearRect(0, 0, 256, 256); ctx.drawImage(img, (256-w)/2, (256-h)/2, w, h);
+    const reduzida = canvas.toDataURL('image/webp', 0.78);
+    if (reduzida.length > 135000) return toast('A imagem ficou grande demais. Tente outra imagem mais simples.');
+    await salvarEdicaoServidor({ icone: reduzida }); toast('Ícone do servidor atualizado.');
+  } catch (err) { toast('Não foi possível processar essa imagem.'); }
+});
 
 function renderizarCanais(canais) {
   const texto = canais.filter(c => c.tipo === 'texto');
@@ -336,12 +486,29 @@ function garantirWs() {
     ws.addEventListener('message', (ev) => tratarMensagemWs(JSON.parse(ev.data)));
     ws.addEventListener('close', () => {
       if (estado.ws === ws) estado.ws = null;
+      estado.servidoresInscritos.clear();
+      estado.canaisInscritos.clear();
     });
     ws.addEventListener('error', (e) => reject(e));
   });
 }
 
 function tratarMensagemWs(msg) {
+  if (msg.tipo === 'entrou_servidor' && msg.servidorId) {
+    estado.membrosOnlineServidor.set(msg.servidorId, msg.membrosOnline || []);
+    if (estado.servidorAtual && estado.servidorAtual.id === msg.servidorId) renderizarPainelServidor();
+  }
+  if (msg.tipo === 'membro_online' && msg.servidorId) {
+    const lista = estado.membrosOnlineServidor.get(msg.servidorId) || [];
+    if (!lista.some(m => m.id === msg.usuario.id)) lista.push(msg.usuario);
+    estado.membrosOnlineServidor.set(msg.servidorId, lista);
+    if (estado.servidorAtual && estado.servidorAtual.id === msg.servidorId) renderizarPainelServidor();
+  }
+  if (msg.tipo === 'membro_offline' && msg.servidorId) {
+    const lista = (estado.membrosOnlineServidor.get(msg.servidorId) || []).filter(m => m.id !== msg.usuarioId);
+    estado.membrosOnlineServidor.set(msg.servidorId, lista);
+    if (estado.servidorAtual && estado.servidorAtual.id === msg.servidorId) renderizarPainelServidor();
+  }
   if (msg.tipo === 'mensagem') {
     const vendoEsseCanal = estado.canalAtual && msg.canalId === estado.canalAtual.id && !document.hidden;
     if (vendoEsseCanal) {

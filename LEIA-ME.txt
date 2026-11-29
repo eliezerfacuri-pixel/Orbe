@@ -1,0 +1,53 @@
+ORBE — COMUNIDADE OFICIAL
+
+O QUE ESTA ATUALIZAÇÃO FAZ
+- Cria uma única comunidade oficial compartilhada no banco Neon.
+- Adiciona automaticamente contas novas e contas antigas como membros.
+- Coloca a comunidade oficial no topo da lista de servidores.
+- Permite ocultar a comunidade sem remover o usuário dos membros.
+- Permite mostrar novamente a comunidade pela própria lista de servidores.
+- Preserva mensagens e histórico ao ocultar.
+- Protege a comunidade contra edição/criação de canais por membros comuns.
+- Cria os canais: conversa-geral, jogos, criatividade, sugestoes e ajuda.
+
+ARQUIVOS ATUALIZADOS
+- server/index.js
+- public/index.html
+- public/js/app.js
+- public/css/style.css
+
+NÃO ALTERA
+- server/db.js
+- server/ws.js
+- package.json / package-lock.json
+- DATABASE_URL ou configurações do Render
+- mensagens, contas e servidores existentes
+
+INSTALAÇÃO NO TERMUX
+1. Extraia TODO o ZIP na raiz do projeto Orbe, a pasta que contém package.json.
+   A extração deve criar APLICAR.sh e a pasta arquivos/.
+2. No Termux, execute:
+
+   cd /sdcard/Download/orbe/beta/orbe
+   bash APLICAR.sh
+
+3. O instalador cria um backup automático e verifica a sintaxe JavaScript.
+4. Confira as alterações antes de publicar:
+
+   git status --short
+   git diff --check
+
+5. Se estiver tudo certo, publique:
+
+   git add server/index.js public/index.html public/js/app.js public/css/style.css
+   git commit -m "Add official Orbe community server"
+   git push
+
+APÓS O DEPLOY
+Quando o Render iniciar a nova versão, o servidor cria a comunidade oficial uma única vez no Neon e associa as contas existentes. Depois, teste com uma conta antiga e, se possível, uma conta nova.
+
+IMPORTANTE
+- Não apague nem recrie o banco Neon.
+- Não cole DATABASE_URL, senhas ou tokens no chat.
+- A comunidade fica compartilhada; não é criada uma cópia para cada usuário.
+- Ocultar apenas tira o servidor da lista visual. O usuário continua sendo membro e pode restaurá-lo.

@@ -39,6 +39,130 @@ function pegaUsuarioPorToken(req) {
   return data.users[userId] || null;
 }
 
+function normalizaServidor(server) {
+  if (!Array.isArray(server.membros)) server.membros = [];
+  if (!Array.isArray(server.canais)) server.canais = [];
+  if (!server.descricao) server.descricao = '';
+  if (typeof server.icone !== 'string') server.icone = '';
+  if (!server.cargos || typeof server.cargos !== 'object') server.cargos = {};
+  for (const uid of server.membros) {
+    if (uid === server.dono) server.cargos[uid] = 'dono';
+    else if (!['moderador', 'membro'].includes(server.cargos[uid])) server.cargos[uid] = 'membro';
+  }
+  return server;
+}
+
+function cargoDoUsuario(server, userId) {
+  normalizaServidor(server);
+  if (server.dono === userId) return 'dono';
+  return server.cargos[userId] === 'moderador' ? 'moderador' : 'membro';
+}
+
+function ehMembro(server, userId) {
+  return !!server && Array.isArray(server.membros) && server.membros.includes(userId);
+}
+
+function podeCriarCanal(server, userId) {
+  return ehMembro(server, userId) && ['dono', 'moderador'].includes(cargoDoUsuario(server, userId));
+}
+
+// ---------- comunidade oficial do Orbe ----------
+const NOME_SERVIDOR_OFICIAL = 'Orbe • Comunidade Oficial';
+
+function garantirEstruturaServidorOficial(data) {
+  data.meta = data.meta && typeof data.meta === 'object' ? data.meta : {};
+  data.users = data.users || {};
+  data.servers = data.servers || {};
+  data.channels = data.channels || {};
+  data.messages = data.messages || {};
+
+  const idAnterior = data.meta.servidorOficialId || null;
+  let serverId = idAnterior || 'orbe-comunidade-oficial';
+  if (data.servers[serverId] && !data.servers[serverId].oficial) {
+    serverId = db.id();
+  }
+  data.meta.servidorOficialId = serverId;
+
+  let server = data.servers[serverId];
+  let mudou = idAnterior !== serverId;
+  if (!server) {
+    server = data.servers[serverId] = {
+      id: serverId,
+      nome: NOME_SERVIDOR_OFICIAL,
+      descricao: 'A comunidade oficial de todos que fazem parte do Orbe.',
+      icone: '',
+      dono: null,
+      convite: null,
+      oficial: true,
+      canais: [],
+      membros: [],
+      cargos: {},
+    };
+    mudou = true;
+  }
+
+  if (server.oficial !== true || server.nome !== NOME_SERVIDOR_OFICIAL || server.dono !== null || server.convite !== null) mudou = true;
+  server.oficial = true;
+  server.nome = NOME_SERVIDOR_OFICIAL;
+  server.dono = null;
+  server.convite = null;
+  normalizaServidor(server);
+
+  const canaisPadrao = [
+    ['conversa-geral', 'texto'],
+    ['jogos', 'texto'],
+    ['criatividade', 'texto'],
+    ['sugestoes', 'texto'],
+    ['ajuda', 'texto'],
+  ];
+  if (!server.canais.length) {
+    for (const [nome, tipo] of canaisPadrao) {
+      const canalId = db.id();
+      data.channels[canalId] = { id: canalId, serverId, nome, tipo };
+      server.canais.push(canalId);
+    }
+    mudou = true;
+  }
+
+  for (const usuario of Object.values(data.users)) {
+    usuario.servidores = Array.isArray(usuario.servidores) ? usuario.servidores : [];
+    if (!Array.isArray(usuario.servidoresOcultos)) {
+      usuario.servidoresOcultos = [];
+      mudou = true;
+    }
+    if (!server.membros.includes(usuario.id)) {
+      server.membros.push(usuario.id);
+      mudou = true;
+    }
+    if (!usuario.servidores.includes(serverId)) {
+      usuario.servidores.unshift(serverId);
+      mudou = true;
+    } else if (usuario.servidores[0] !== serverId) {
+      usuario.servidores = [serverId, ...usuario.servidores.filter(id => id !== serverId)];
+      mudou = true;
+    }
+    if (server.cargos[usuario.id] !== 'membro') {
+      server.cargos[usuario.id] = 'membro';
+      mudou = true;
+    }
+  }
+
+  return { server, mudou };
+}
+
+function adicionarUsuarioAoServidorOficial(data, usuario) {
+  const { server } = garantirEstruturaServidorOficial(data);
+  usuario.servidores = Array.isArray(usuario.servidores) ? usuario.servidores : [];
+  usuario.servidoresOcultos = Array.isArray(usuario.servidoresOcultos) ? usuario.servidoresOcultos : [];
+  if (!server.membros.includes(usuario.id)) server.membros.push(usuario.id);
+  if (!usuario.servidores.includes(server.id)) usuario.servidores.unshift(server.id);
+  else if (usuario.servidores[0] !== server.id) {
+    usuario.servidores = [server.id, ...usuario.servidores.filter(id => id !== server.id)];
+  }
+  server.cargos[usuario.id] = 'membro';
+  return server;
+}
+
 function enviaJson(res, status, obj) {
   const body = JSON.stringify(obj);
   res.writeHead(status, {
@@ -119,12 +243,13 @@ async function apiRouter(req, res, url) {
   if (!data.servers) data.servers = {};
   if (!data.channels) data.channels = {};
   if (!data.messages) data.messages = {};
+  for (const server of Object.values(data.servers)) normalizaServidor(server);
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-      'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
+      'Access-Control-Allow-Methods': 'GET,POST,PATCH,OPTIONS',
     });
     return res.end();
   }
@@ -138,8 +263,9 @@ async function apiRouter(req, res, url) {
     const jaExiste = Object.values(data.users).some(u => u.nome.toLowerCase() === nome.toLowerCase());
     if (jaExiste) return enviaJson(res, 409, { erro: 'Esse nome de usuário já existe.' });
     const userId = db.id();
-    data.users[userId] = { id: userId, nome, senhaHash: hashSenha(senha), criadoEm: Date.now(), servidores: [] };
-    db.save();
+    data.users[userId] = { id: userId, nome, senhaHash: hashSenha(senha), criadoEm: Date.now(), servidores: [], servidoresOcultos: [] };
+    adicionarUsuarioAoServidorOficial(data, data.users[userId]);
+    await db.save();
     const token = gerarToken(userId);
     return enviaJson(res, 200, { token, usuario: { id: userId, nome } });
   }
@@ -152,6 +278,9 @@ async function apiRouter(req, res, url) {
     if (!user || !verificaSenha(senha, user.senhaHash)) {
       return enviaJson(res, 401, { erro: 'Usuário ou senha inválidos.' });
     }
+    adicionarUsuarioAoServidorOficial(data, user);
+    // Garante que a associação e a migração de contas antigas estejam persistidas.
+    await db.save();
     const token = gerarToken(user.id);
     return enviaJson(res, 200, { token, usuario: { id: user.id, nome: user.nome } });
   }
@@ -165,8 +294,34 @@ async function apiRouter(req, res, url) {
   }
 
   if (url.pathname === '/api/servidores' && req.method === 'GET') {
-    const lista = (usuario.servidores || []).map(sid => data.servers[sid]).filter(Boolean);
+    const ocultos = new Set(Array.isArray(usuario.servidoresOcultos) ? usuario.servidoresOcultos : []);
+    const lista = (usuario.servidores || []).map(sid => data.servers[sid]).filter(server => server && !(server.oficial && ocultos.has(server.id)));
     return enviaJson(res, 200, lista);
+  }
+
+  if (url.pathname === '/api/servidores/oficial/estado' && req.method === 'GET') {
+    const serverId = data.meta && data.meta.servidorOficialId;
+    return enviaJson(res, 200, { oculto: !!(serverId && (usuario.servidoresOcultos || []).includes(serverId)) });
+  }
+
+  if (url.pathname === '/api/servidores/oficial/ocultar' && req.method === 'POST') {
+    const serverId = data.meta && data.meta.servidorOficialId;
+    const server = serverId && data.servers[serverId];
+    if (!server || !ehMembro(server, usuario.id)) return enviaJson(res, 404, { erro: 'Comunidade oficial não encontrada.' });
+    usuario.servidoresOcultos = Array.isArray(usuario.servidoresOcultos) ? usuario.servidoresOcultos : [];
+    if (!usuario.servidoresOcultos.includes(serverId)) usuario.servidoresOcultos.push(serverId);
+    await db.save();
+    return enviaJson(res, 200, { ok: true, oculto: true });
+  }
+
+  if (url.pathname === '/api/servidores/oficial/mostrar' && req.method === 'POST') {
+    const serverId = data.meta && data.meta.servidorOficialId;
+    const server = serverId && data.servers[serverId];
+    if (!server) return enviaJson(res, 404, { erro: 'Comunidade oficial não encontrada.' });
+    adicionarUsuarioAoServidorOficial(data, usuario);
+    usuario.servidoresOcultos = (usuario.servidoresOcultos || []).filter(id => id !== serverId);
+    await db.save();
+    return enviaJson(res, 200, { ok: true, oculto: false });
   }
 
   if (url.pathname === '/api/servidores' && req.method === 'POST') {
@@ -174,7 +329,7 @@ async function apiRouter(req, res, url) {
     const nome = (body.nome || 'Novo servidor').trim().slice(0, 50);
     const serverId = db.id();
     const convite = crypto.randomBytes(4).toString('hex');
-    data.servers[serverId] = { id: serverId, nome, dono: usuario.id, convite, canais: [], membros: [usuario.id] };
+    data.servers[serverId] = { id: serverId, nome, descricao: '', icone: '', dono: usuario.id, convite, canais: [], membros: [usuario.id], cargos: { [usuario.id]: 'dono' } };
     // canal padrão
     const canalId = db.id();
     data.channels[canalId] = { id: canalId, serverId, nome: 'geral', tipo: 'texto' };
@@ -194,25 +349,67 @@ async function apiRouter(req, res, url) {
     const convite = (body.convite || '').trim();
     const server = Object.values(data.servers).find(s => s.convite === convite);
     if (!server) return enviaJson(res, 404, { erro: 'Convite inválido.' });
+    normalizaServidor(server);
     if (!server.membros.includes(usuario.id)) server.membros.push(usuario.id);
+    server.cargos[usuario.id] = server.dono === usuario.id ? 'dono' : 'membro';
     usuario.servidores = usuario.servidores || [];
     if (!usuario.servidores.includes(server.id)) usuario.servidores.push(server.id);
     db.save();
     return enviaJson(res, 200, server);
   }
 
+  const servidorMatch = url.pathname.match(/^\/api\/servidores\/([^/]+)$/);
+  if (servidorMatch && req.method === 'PATCH') {
+    const server = data.servers[servidorMatch[1]];
+    if (!server) return enviaJson(res, 404, { erro: 'Servidor não encontrado.' });
+    if (server.dono !== usuario.id) return enviaJson(res, 403, { erro: 'Somente o dono pode editar o servidor.' });
+    const body = await lerCorpo(req);
+    if (typeof body.nome === 'string') {
+      const nome = body.nome.trim().slice(0, 50);
+      if (nome.length < 2) return enviaJson(res, 400, { erro: 'O nome precisa ter ao menos 2 caracteres.' });
+      server.nome = nome;
+    }
+    if (typeof body.descricao === 'string') server.descricao = body.descricao.trim().slice(0, 240);
+    if (typeof body.icone === 'string') {
+      if (body.icone && (!/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(body.icone) || body.icone.length > 140000)) {
+        return enviaJson(res, 400, { erro: 'Ícone inválido ou muito grande.' });
+      }
+      server.icone = body.icone;
+    }
+    db.save();
+    return enviaJson(res, 200, server);
+  }
+
+  const cargoMatch = url.pathname.match(/^\/api\/servidores\/([^/]+)\/membros\/([^/]+)\/cargo$/);
+  if (cargoMatch && req.method === 'PATCH') {
+    const server = data.servers[cargoMatch[1]];
+    const membroId = decodeURIComponent(cargoMatch[2]);
+    if (!server) return enviaJson(res, 404, { erro: 'Servidor não encontrado.' });
+    if (server.dono !== usuario.id) return enviaJson(res, 403, { erro: 'Somente o dono pode alterar cargos.' });
+    if (!ehMembro(server, membroId)) return enviaJson(res, 404, { erro: 'Membro não encontrado.' });
+    if (membroId === server.dono) return enviaJson(res, 400, { erro: 'O cargo do dono não pode ser alterado.' });
+    const body = await lerCorpo(req);
+    if (!['moderador', 'membro'].includes(body.cargo)) return enviaJson(res, 400, { erro: 'Cargo inválido.' });
+    server.cargos[membroId] = body.cargo;
+    db.save();
+    return enviaJson(res, 200, { ok: true, cargo: body.cargo });
+  }
+
   const canaisMatch = url.pathname.match(/^\/api\/servidores\/([^/]+)\/canais$/);
   if (canaisMatch && req.method === 'GET') {
     const server = data.servers[canaisMatch[1]];
     if (!server) return enviaJson(res, 404, { erro: 'Servidor não encontrado.' });
+    if (!ehMembro(server, usuario.id)) return enviaJson(res, 403, { erro: 'Você não é membro deste servidor.' });
     const lista = server.canais.map(cid => data.channels[cid]).filter(Boolean);
     return enviaJson(res, 200, lista);
   }
   if (canaisMatch && req.method === 'POST') {
     const server = data.servers[canaisMatch[1]];
     if (!server) return enviaJson(res, 404, { erro: 'Servidor não encontrado.' });
+    if (!podeCriarCanal(server, usuario.id)) return enviaJson(res, 403, { erro: 'Somente o dono ou um moderador pode criar canais.' });
     const body = await lerCorpo(req);
     const nome = (body.nome || 'novo-canal').trim().slice(0, 40);
+    if (!nome) return enviaJson(res, 400, { erro: 'Informe um nome para o canal.' });
     const tipo = body.tipo === 'voz' ? 'voz' : 'texto';
     const canalId = db.id();
     data.channels[canalId] = { id: canalId, serverId: server.id, nome, tipo };
@@ -224,6 +421,10 @@ async function apiRouter(req, res, url) {
   const msgsMatch = url.pathname.match(/^\/api\/canais\/([^/]+)\/mensagens$/);
   if (msgsMatch && req.method === 'GET') {
     const canalId = msgsMatch[1];
+    const canal = data.channels[canalId];
+    const server = canal && data.servers[canal.serverId];
+    if (!canal || !server) return enviaJson(res, 404, { erro: 'Canal não encontrado.' });
+    if (!ehMembro(server, usuario.id)) return enviaJson(res, 403, { erro: 'Você não tem acesso a este canal.' });
     const lista = (data.messages[canalId] || []).slice(-200);
     return enviaJson(res, 200, lista);
   }
@@ -232,7 +433,9 @@ async function apiRouter(req, res, url) {
   if (membrosMatch && req.method === 'GET') {
     const server = data.servers[membrosMatch[1]];
     if (!server) return enviaJson(res, 404, { erro: 'Servidor não encontrado.' });
-    const lista = server.membros.map(uid => data.users[uid]).filter(Boolean).map(u => ({ id: u.id, nome: u.nome }));
+    if (!ehMembro(server, usuario.id)) return enviaJson(res, 403, { erro: 'Você não é membro deste servidor.' });
+    const onlineIds = new Set(usuariosOnlineNoServidor(server.id));
+    const lista = server.membros.map(uid => data.users[uid]).filter(Boolean).map(u => ({ id: u.id, nome: u.nome, cargo: cargoDoUsuario(server, u.id), online: onlineIds.has(u.id) }));
     return enviaJson(res, 200, lista);
   }
 
@@ -290,6 +493,31 @@ const server = http.createServer((req, res) => {
 // ---------- WebSocket: chat em tempo real + sinalização WebRTC ----------
 // canalId -> Map(ws -> {userId, nome})
 const presencaPorCanal = new Map();
+// servidorId -> Map(ws -> {userId, nome})
+const presencaPorServidor = new Map();
+
+function usuariosOnlineNoServidor(servidorId) {
+  const mapa = presencaPorServidor.get(servidorId);
+  return mapa ? [...new Set([...mapa.values()].map(v => v.userId))] : [];
+}
+
+function broadcastServidor(servidorId, objeto, ignorarWs) {
+  const mapa = presencaPorServidor.get(servidorId);
+  if (!mapa) return;
+  const str = JSON.stringify(objeto);
+  for (const ws of mapa.keys()) if (ws !== ignorarWs) ws.send(str);
+}
+
+function removeDosServidores(ws) {
+  for (const [servidorId, mapa] of presencaPorServidor.entries()) {
+    if (!mapa.has(ws)) continue;
+    const info = mapa.get(ws); mapa.delete(ws);
+    if (![...mapa.values()].some(v => v.userId === info.userId)) {
+      broadcastServidor(servidorId, { tipo: 'membro_offline', servidorId, usuarioId: info.userId });
+    }
+    if (mapa.size === 0) presencaPorServidor.delete(servidorId);
+  }
+}
 
 function membrosDoCanal(canalId) {
   const mapa = presencaPorCanal.get(canalId);
@@ -336,8 +564,25 @@ server.on('upgrade', (req, socket, head) => {
     try { msg = JSON.parse(raw); } catch (e) { return; }
     const data = db.load();
 
+    if (msg.tipo === 'entrar_servidor') {
+      const servidorId = String(msg.servidorId || '');
+      const server = data.servers[servidorId];
+      if (!server || !ehMembro(server, usuario.id)) return;
+      if (!presencaPorServidor.has(servidorId)) presencaPorServidor.set(servidorId, new Map());
+      const mapa = presencaPorServidor.get(servidorId);
+      const jaOnline = usuariosOnlineNoServidor(servidorId);
+      const jaEstavaOnline = jaOnline.includes(usuario.id);
+      mapa.set(ws, { userId: usuario.id, nome: usuario.nome });
+      ws.send(JSON.stringify({ tipo: 'entrou_servidor', servidorId, membrosOnline: [...new Map([...mapa.values()].map(v => [v.userId, { id: v.userId, nome: v.nome }])).values()] }));
+      if (!jaEstavaOnline) broadcastServidor(servidorId, { tipo: 'membro_online', servidorId, usuario: { id: usuario.id, nome: usuario.nome } }, ws);
+      return;
+    }
+
     if (msg.tipo === 'entrar_canal') {
       const canalId = msg.canalId;
+      const canal = data.channels[canalId];
+      const server = canal && data.servers[canal.serverId];
+      if (!canal || !server || !ehMembro(server, usuario.id)) return;
       if (!presencaPorCanal.has(canalId)) presencaPorCanal.set(canalId, new Map());
       const mapa = presencaPorCanal.get(canalId);
       const jaEstava = membrosDoCanal(canalId);
@@ -354,6 +599,14 @@ server.on('upgrade', (req, socket, head) => {
         broadcast(msg.canalId, { tipo: 'presenca_saiu', canalId: msg.canalId, usuarioId: usuario.id });
       }
       return;
+    }
+
+    if (['mensagem', 'editar_mensagem', 'apagar_mensagem', 'reagir', 'digitando', 'sinal_webrtc'].includes(msg.tipo)) {
+      const canal = data.channels[msg.canalId];
+      const server = canal && data.servers[canal.serverId];
+      if (!canal || !server || !ehMembro(server, usuario.id)) return;
+      const mapaPresenca = presencaPorCanal.get(msg.canalId);
+      if (!mapaPresenca || !mapaPresenca.has(ws)) return;
     }
 
     if (msg.tipo === 'mensagem') {
@@ -451,10 +704,14 @@ server.on('upgrade', (req, socket, head) => {
     }
   });
 
-  ws.on('close', () => removeDeTodosOsCanais(ws));
+  ws.on('close', () => { removeDeTodosOsCanais(ws); removeDosServidores(ws); });
 });
 
-db.init().then(() => {
+db.init().then(async () => {
+  const data = db.load();
+  const oficial = garantirEstruturaServidorOficial(data);
+  if (oficial.mudou) await db.save();
+  console.log('Comunidade oficial do Orbe pronta.');
   server.listen(PORT, () => {
     console.log(`Servidor rodando na porta ${PORT}`);
   });

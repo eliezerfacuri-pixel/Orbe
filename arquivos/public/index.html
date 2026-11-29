@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<title>Orbe — chat, voz e gravação</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/css/style.css">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@500;700;800&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+</head>
+<body>
+
+<!-- TELA DE ENTRADA -->
+<section id="tela-auth" class="tela ativa">
+  <div class="auth-card">
+    <div class="auth-brand">
+      <div class="auth-orb"></div>
+      <h1>Orbe</h1>
+      <p>Servidores, voz e gravação — direto do navegador.</p>
+    </div>
+    <div class="auth-tabs">
+      <button class="auth-tab ativa" data-tab="entrar">Entrar</button>
+      <button class="auth-tab" data-tab="registrar">Criar conta</button>
+    </div>
+    <form id="form-entrar" class="auth-form">
+      <label>Usuário<input type="text" id="entrar-nome" autocomplete="username" required></label>
+      <label>Senha<input type="password" id="entrar-senha" autocomplete="current-password" required></label>
+      <button type="submit" class="btn-primario">Entrar</button>
+      <p class="auth-erro" id="entrar-erro"></p>
+    </form>
+    <form id="form-registrar" class="auth-form oculto">
+      <label>Usuário<input type="text" id="registrar-nome" required></label>
+      <label>Senha<input type="password" id="registrar-senha" required></label>
+      <button type="submit" class="btn-primario">Criar conta</button>
+      <p class="auth-erro" id="registrar-erro"></p>
+    </form>
+  </div>
+</section>
+
+<!-- APP PRINCIPAL -->
+<section id="tela-app" class="tela">
+
+  <!-- TELA 1: SERVIDORES -->
+  <div id="view-servidores" class="view ativa">
+    <header class="topo">
+      <h2>Seus servidores</h2>
+      <button id="btn-sair-conta" class="btn-icone" title="Sair">⏻</button>
+    </header>
+    <ul id="lista-servidores" class="lista-servidores"></ul>
+    <div class="acoes-servidor">
+      <button id="btn-mostrar-oficial" class="btn-secundario btn-mostrar-oficial" hidden>Mostrar comunidade oficial</button>
+      <button id="btn-criar-servidor" class="btn-secundario">+ Criar servidor</button>
+      <button id="btn-entrar-servidor" class="btn-secundario">Entrar com convite</button>
+    </div>
+  </div>
+
+  <!-- TELA 2: CANAIS -->
+  <div id="view-canais" class="view">
+    <header class="topo">
+      <button class="btn-voltar" data-voltar="servidores">←</button>
+      <h2 id="nome-servidor-atual">Servidor</h2>
+      <button id="btn-info-servidor" class="btn-icone" title="Detalhes do servidor" aria-expanded="false">ⓘ</button>
+      <button id="btn-convite" class="btn-icone" title="Convite">🔗</button>
+    </header>
+    <section id="painel-servidor" class="painel-servidor" hidden>
+      <div class="painel-servidor-topo">
+        <div id="painel-servidor-icone" class="painel-servidor-icone">O</div>
+        <div class="painel-servidor-identidade">
+          <strong id="painel-servidor-nome">Servidor</strong>
+          <p id="painel-servidor-descricao">Sem descrição.</p>
+          <span id="painel-servidor-cargo" class="cargo-atual"></span>
+        </div>
+        <button id="btn-editar-servidor" class="btn-secundario btn-editar-servidor" type="button">Editar</button>
+      </div>
+      <input id="input-icone-servidor" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+      <div class="painel-membros-cabecalho">
+        <h3>Membros</h3>
+        <span id="contador-membros-online">0 online</span>
+      </div>
+      <ul id="lista-membros-servidor" class="lista-membros-servidor"></ul>
+    </section>
+    <div class="grupo-canais">
+      <h3>Canais de texto</h3>
+      <ul id="lista-canais-texto" class="lista-canais"></ul>
+    </div>
+    <div class="grupo-canais">
+      <h3>Canais de voz</h3>
+      <ul id="lista-canais-voz" class="lista-canais"></ul>
+    </div>
+    <div class="acoes-servidor">
+      <button id="btn-criar-canal-texto" class="btn-secundario">+ Canal de texto</button>
+      <button id="btn-criar-canal-voz" class="btn-secundario">+ Canal de voz</button>
+    </div>
+  </div>
+
+  <!-- TELA 3: CHAT DE TEXTO -->
+  <div id="view-chat" class="view">
+    <header class="topo">
+      <button class="btn-voltar" data-voltar="canais">←</button>
+      <h2>#<span id="nome-canal-atual">geral</span></h2>
+    </header>
+    <ul id="lista-mensagens" class="lista-mensagens"></ul>
+    <p id="indicador-digitando" class="indicador-digitando"></p>
+    <div id="barra-resposta" class="barra-resposta oculto">
+      <div class="barra-resposta-info">
+        <span class="barra-resposta-rotulo">Respondendo a <strong id="barra-resposta-nome"></strong></span>
+        <span class="barra-resposta-texto" id="barra-resposta-texto"></span>
+      </div>
+      <button type="button" id="btn-cancelar-resposta" class="btn-icone">✕</button>
+    </div>
+    <div id="barra-edicao" class="barra-resposta oculto">
+      <div class="barra-resposta-info">
+        <span class="barra-resposta-rotulo">Editando mensagem</span>
+      </div>
+      <button type="button" id="btn-cancelar-edicao" class="btn-icone">✕</button>
+    </div>
+    <div id="preview-anexo" class="preview-anexo oculto">
+      <img id="preview-anexo-img" alt="Pré-visualização da imagem">
+      <button type="button" id="btn-remover-anexo" class="btn-icone">✕</button>
+    </div>
+    <form id="form-mensagem" class="barra-mensagem">
+      <input type="file" id="input-arquivo" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+      <button type="button" id="btn-anexar" class="btn-icone" title="Enviar imagem">📎</button>
+      <input type="text" id="input-mensagem" placeholder="Mandar mensagem..." autocomplete="off">
+      <button type="submit">➤</button>
+    </form>
+  </div>
+
+  <!-- TELA 4: CHAMADA DE VOZ/VÍDEO -->
+  <div id="view-chamada" class="view">
+    <header class="topo">
+      <button class="btn-voltar" data-voltar="canais">←</button>
+      <h2>🔊 <span id="nome-canal-voz-atual">voz</span></h2>
+      <button id="btn-gravar-tela" class="btn-icone" title="Gravar a chamada">⏺</button>
+    </header>
+    <div id="grade-video" class="grade-video"></div>
+    <div class="controles-chamada">
+      <button id="btn-toggle-mic" class="btn-controle ativo">🎤</button>
+      <button id="btn-toggle-cam" class="btn-controle">📷</button>
+      <button id="btn-gravar-local" class="btn-controle" title="Gravar minha câmera/voz">⏺ Gravar eu</button>
+      <button id="btn-sair-chamada" class="btn-controle btn-perigo">Sair</button>
+    </div>
+    <p id="status-gravacao" class="status-gravacao"></p>
+  </div>
+
+</section>
+
+<div id="toast" class="toast"></div>
+
+<script src="/js/app.js"></script>
+</body>
+</html>
